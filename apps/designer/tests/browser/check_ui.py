@@ -1,11 +1,9 @@
 """Run from the One root with Playwright, Chrome and a local jQuery file. No HTTP listener."""
 
 import json
-import os
 import sys
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from fastapi.testclient import TestClient
@@ -146,12 +144,48 @@ def check_admin(browser, client):
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     assert page.locator("#view article").evaluate("el => el.scrollWidth > el.clientWidth")
     page.set_viewport_size(desktop)
-    page.click("[data-tab=settings]")
+    page.click("[data-tab=pipelines]")
+    page.click("#open-connections")
+    page.wait_for_selector("#connections")
+    assert page.url.endswith("/designer/#settings")
+    page.evaluate("""() => Object.defineProperty(navigator, 'clipboard', {
+        value: {writeText: async text => {window.copied = text}}
+    })""")
+    page.fill("#connections [name=account]", "1")
+    page.fill("#connections [name=amo_url]", "https://sample.amocrm.ru/")
+    page.fill("#connections [name=amo]", "private-amo-token")
+    page.fill("#connections [name=disk]", "private-disk-token")
+    page.click("#generate-webhook")
+    webhook = page.input_value("#connections [name=webhook_secret]")
+    assert webhook and page.is_enabled("#copy-webhook")
+    page.click("#copy-webhook")
+    assert page.evaluate("window.copied") == ORIGIN + "/designer/webhooks/amocrm/" + webhook
+    page.fill("#limits [name=artifact_limit]", "1048576")
+    page.fill("#limits [name=unpacked_limit]", "2097152")
+    page.click("#limits button")
+    page.locator("#limits").get_by_text("Сохранено", exact=True).wait_for()
+    assert page.input_value("#connections [name=webhook_secret]") == webhook
     for mode in ("production", "test"):
         for key in ("source_root", "output_root"):
             page.fill(f'input[name="{mode}.{key}"]', f"\\\\synthetic\\{mode}-{key}")
+    page.click("#connections button[type=submit]")
+    page.locator("#connections").get_by_text("Сохранено", exact=True).wait_for()
+    assert page.is_disabled("#copy-webhook")
+    for key in ("amo", "disk", "webhook_secret"):
+        assert not page.input_value(f"#connections [name={key}]")
+    assert webhook not in page.content() and "private-amo-token" not in page.content()
     page.click("#config button")
-    page.get_by_text("Сохранено", exact=True).wait_for()
+    page.locator("#config").get_by_text("Сохранено", exact=True).wait_for()
+    page.reload()
+    page.wait_for_selector("#connections")
+    assert page.input_value("#connections [name=account]") == "1"
+    assert page.input_value("#connections [name=amo_url]") == "https://sample.amocrm.ru"
+    assert page.input_value("#limits [name=artifact_limit]") == "1048576"
+    assert page.input_value("#limits [name=unpacked_limit]") == "2097152"
+    page.check("#connections [name=remove_disk]")
+    page.click("#connections button[type=submit]")
+    page.locator("#connections").get_by_text("Сохранено", exact=True).wait_for()
+    assert not page.locator("#connections [name=remove_disk]").count()
     page.click("[data-tab=workers]")
     page.fill("#register input", "mock")
     page.click("#register button")
@@ -190,7 +224,6 @@ if __name__ == "__main__":
     with (
         sync_playwright() as pw,
         tempfile.TemporaryDirectory() as root,
-        patch.dict(os.environ, {"DESIGNER_ADMIN_USER_ID": "10", "DESIGNER_AMO_ACCOUNT_ID": "1"}),
     ):
         browser = pw.chromium.launch(
             channel="chrome", headless=True, args=["--disable-background-networking"]

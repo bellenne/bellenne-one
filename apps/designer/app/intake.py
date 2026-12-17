@@ -172,7 +172,7 @@ def route_lead(db, account, lead_id, lead):
     return create_job(db, "production", order, spec, raw, route, account, lead_id, outcome, error)
 
 
-def read_lead(account, lead, database=None):
+def read_lead(account, lead, database):
     with amo_client(account, database) as client:
         return client.get_lead(str(lead))
 

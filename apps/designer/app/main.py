@@ -2,7 +2,6 @@ import asyncio
 import hmac
 import json
 import logging
-import os
 import re
 import secrets
 import time
@@ -23,7 +22,9 @@ from fastapi import (
     Response,
     UploadFile,
 )
-from fastapi.responses import FileResponse
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import Field, PositiveInt
 
@@ -94,9 +95,7 @@ def optional_event_id(fields, key):
 
 
 def create_app(root=None, *, fetch=None, clock=time.time, poll=True):
-    database = Database(root or os.getenv("DESIGNER_DATA_DIR", "/data"))
-    cap = int(os.getenv("DESIGNER_ARTIFACT_LIMIT", "125829120"))
-    unpacked = int(os.getenv("DESIGNER_UNPACKED_LIMIT", "268435456"))
+    database = Database(root or "/data")
     reader = fetch or (lambda account, lead: read_lead(account, lead, database))
 
     def tick():
@@ -121,6 +120,7 @@ def create_app(root=None, *, fetch=None, clock=time.time, poll=True):
     @asynccontextmanager
     async def lifespan(_):
         database.migrate()
+        connections.initialize_key(database)
         stop = asyncio.Event()
         actions = (
             tick,
@@ -140,13 +140,23 @@ def create_app(root=None, *, fetch=None, clock=time.time, poll=True):
     )
     app.state.database = database
 
-    def administrator(request: Request):
-        expected_id = os.getenv("DESIGNER_ADMIN_USER_ID", "")
-        user = request.headers.get("X-Bellenne-User-Id", "")
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError):
+        if request.url.path == "/admin/connections":
+            # FastAPI normally echoes the rejected input, including credentials.
+            detail = "Проверьте значения полей подключения"
+            for error in exc.errors():
+                if error["loc"][-1:] == ("artifact_limit",):
+                    detail = "Лимит загрузки должен быть целым числом байт больше нуля и меньше 128 МиБ"
+                elif error["loc"][-1:] == ("unpacked_limit",):
+                    detail = "Укажите допустимое положительное число байт для распаковки"
+            return JSONResponse(status_code=422, content={"detail": detail})
+        return await request_validation_exception_handler(request, exc)
+
+    def platform_user(request: Request):
+        user = request.headers.get("X-Bellenne-User-Id", "").strip()
         if not user:
             raise HTTPException(401, "Platform login required")
-        if not expected_id or user != expected_id:
-            raise HTTPException(403, "Designer administrator required")
         if request.method not in {"GET", "HEAD"}:
             expected = unquote(request.headers.get("X-Bellenne-Csrf-Token", ""))
             supplied = request.headers.get("X-CSRF-Token", "")
@@ -165,7 +175,7 @@ def create_app(root=None, *, fetch=None, clock=time.time, poll=True):
                     return dict(row)
         raise HTTPException(401, "Worker token required")
 
-    admin_identity = Depends(administrator)
+    admin_identity = Depends(platform_user)
     admin = APIRouter(dependencies=[admin_identity])
     worker_identity = Depends(worker)
     machine = APIRouter(prefix="/api/v1")
@@ -190,7 +200,6 @@ def create_app(root=None, *, fetch=None, clock=time.time, poll=True):
             context={
                 "title": "Автодизайн",
                 "active": "designer",
-                "designer_admin": True,
                 "username": unquote(request.headers.get("X-Bellenne-Username", "")),
                 "platform_csrf_token": unquote(request.headers.get("X-Bellenne-Csrf-Token", "")),
             },
@@ -263,13 +272,7 @@ def create_app(root=None, *, fetch=None, clock=time.time, poll=True):
 
     @admin.get("/admin/connections")
     def integration_status():
-        with database.transaction(write=False) as db:
-            configured = {r[0] for r in db.execute("SELECT name FROM designer_connections")}
-        return {
-            "account": os.getenv("DESIGNER_AMO_ACCOUNT_ID", ""),
-            "connected": {k: k in configured or bool(os.getenv(v)) for k, v in connections.KEYS.items()},
-            "webhook": bool(os.getenv("DESIGNER_WEBHOOK_SHA256")),
-        }
+        return connections.status(database)
 
     @admin.put("/admin/connections")
     def configure_integration(data: connections.Credentials):
@@ -538,12 +541,21 @@ def create_app(root=None, *, fetch=None, clock=time.time, poll=True):
         with database.transaction(write=False) as db:
             return [dict(r) for r in db.execute("SELECT * FROM designer_inbox ORDER BY id DESC LIMIT 100")]
 
+    def webhook_account(db, secret_hash):
+        row = connections.settings(db)
+        if not row["account"] or not hmac.compare_digest(secret_hash, row["webhook_sha256"]):
+            raise HTTPException(404)
+        return row["account"]
+
     @app.post("/webhooks/amocrm/{secret}", status_code=202)
     async def webhook(secret: str, request: Request):
-        account = os.getenv("DESIGNER_AMO_ACCOUNT_ID", "")
-        secret_hash = os.getenv("DESIGNER_WEBHOOK_SHA256", "")
-        if not account.isdecimal() or not hmac.compare_digest(digest(secret), secret_hash):
-            raise HTTPException(404)
+        secret_hash = digest(secret)
+
+        def verify():
+            with database.transaction(write=False) as db:
+                return webhook_account(db, secret_hash)
+
+        account = await asyncio.to_thread(verify)
         body = bytearray()
         async for block in request.stream():
             if len(body) + len(block) > 262144:
@@ -584,6 +596,8 @@ def create_app(root=None, *, fetch=None, clock=time.time, poll=True):
 
         def persist_events():
             with database.transaction() as db:
+                if webhook_account(db, secret_hash) != account:
+                    raise HTTPException(404)
                 for item in events:
                     receive(db, int(account), *item)
 
@@ -708,10 +722,11 @@ def create_app(root=None, *, fetch=None, clock=time.time, poll=True):
             if not saved:
                 queue.verify(db, job, lease, int(clock()))
             _, count = artifacts.authorize(db, job, role, position)
-        with artifacts.stage(database.root, file.file, size, sha256, cap) as path:
+            limits = connections.settings(db)
+        with artifacts.stage(database.root, file.file, size, sha256, limits["artifact_limit"]) as path:
             entries = None
             if role == "preview_zip":
-                entries = artifacts.archive_entries(path, unpacked, count)
+                entries = artifacts.archive_entries(path, limits["unpacked_limit"], count)
             else:
                 artifacts.image_type(path, {"JPEG", "PNG"}, 4_000_000)
 

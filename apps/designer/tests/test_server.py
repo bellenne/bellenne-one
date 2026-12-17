@@ -1,7 +1,6 @@
 import hashlib
 import io
 import json
-import os
 import tempfile
 import time
 import unittest
@@ -14,7 +13,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from apps.designer.app.db import Database, digest
+from apps.designer.app.db import Database
 from apps.designer.app.intake import consume_one, read_lead
 from apps.designer.app.main import create_app
 
@@ -87,16 +86,6 @@ class DesignerFixture(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.now = 1000
         self.crm = Mock(name="read_amo_lead")
-        self.env = patch.dict(
-            os.environ,
-            {
-                "DESIGNER_ADMIN_USER_ID": "41",
-                "DESIGNER_WEBHOOK_SHA256": digest("synthetic"),
-                "DESIGNER_AMO_ACCOUNT_ID": "1",
-            },
-        )
-        self.env.start()
-        self.addCleanup(self.env.stop)
         # In-process ASGI requests only. Unexpected vendor HTTP calls fail the test.
         self.http = patch("httpx.HTTPTransport.handle_request", side_effect=AssertionError("External HTTP"))
         self.transport = self.http.start()
@@ -105,6 +94,10 @@ class DesignerFixture(unittest.TestCase):
         self.app = create_app(self.temp.name, fetch=self.crm, clock=lambda: self.now, poll=False)
         self.client = self.enterContext(TestClient(self.app))
         self.db = self.app.state.database
+        self.admin(
+            "PUT", "/admin/connections",
+            {"account": "1", "amo_url": "https://sample.amocrm.ru", "webhook_secret": "synthetic"},
+        )
         self.admin("PUT", "/admin/settings", CONFIG)
         self.admin("PUT", "/admin/routes/1/2", dict(ROUTE, enabled=True))
 
@@ -181,6 +174,7 @@ class Designer(DesignerFixture):
         restored = Database(backup)
         with restored.transaction() as db:
             for table in (
+                "designer_connection_settings",
                 "designer_connections",
                 "designer_pauses",
                 "designer_alias_commands",
@@ -200,23 +194,27 @@ class Designer(DesignerFixture):
                 db.execute("SELECT state FROM designer_jobs WHERE id=?", (j["job_id"],)).fetchone()[0],
                 "processing",
             )
-            self.assertEqual(db.execute("SELECT count(*) FROM designer_schema_versions").fetchone()[0], 5)
+            self.assertEqual(db.execute("SELECT count(*) FROM designer_schema_versions").fetchone()[0], 6)
             db.execute("UPDATE designer_schema_versions SET checksum='broken' WHERE version LIKE '002%'")
         with self.assertRaisesRegex(RuntimeError, "checksum"):
             restored.migrate()
 
-    def test_rbac_csrf_headers_and_provisioning(self):
-        for path in ("/", "/admin/jobs", "/admin/settings", "/admin/artifacts/1"):
+    def test_platform_session_and_csrf(self):
+        other_user = ADMIN | {"X-Bellenne-User-Id": "99"}
+        for path in ("/", "/ui/designer.js", "/admin/jobs", "/admin/settings", "/admin/connections"):
             self.assertEqual(self.client.get(path).status_code, 401)
-            self.assertEqual(self.client.get(path, headers={"X-Bellenne-User-Id": "99"}).status_code, 403)
-        self.assertEqual(
-            self.client.put(
-                "/admin/pause", headers={"X-Bellenne-User-Id": "41"}, json={"paused": True}
-            ).status_code,
-            403,
-        )
-        self.assertEqual(self.client.get(API + "/config", headers=ADMIN).status_code, 401)
+            self.assertEqual(self.client.get(path, headers=other_user).status_code, 200)
+        self.assertEqual(self.client.get("/admin/artifacts/1").status_code, 401)
+        self.assertEqual(self.client.get("/admin/artifacts/1", headers=other_user).status_code, 404)
+        pause = {"paused": True}
+        self.assertEqual(self.client.put("/admin/pause", json=pause).status_code, 401)
+        for headers in ({"X-Bellenne-User-Id": "99"}, other_user | {"X-CSRF-Token": "invalid"}):
+            self.assertEqual(self.client.put("/admin/pause", headers=headers, json=pause).status_code, 403)
+        self.assertEqual(self.client.put("/admin/pause", headers=other_user, json=pause).status_code, 200)
         self.assertIn("Автодизайн", self.client.get("/", headers=ADMIN).text)
+
+    def test_worker_and_webhook_provisioning(self):
+        self.assertEqual(self.client.get(API + "/config", headers=ADMIN).status_code, 401)
         self.assertEqual(self.client.post("/webhooks/amocrm/wrong").status_code, 404)
         self.assertEqual(
             self.client.post("/webhooks/amocrm/synthetic", data={"account[id]": "9"}).status_code, 422
@@ -427,10 +425,8 @@ class Designer(DesignerFixture):
 
     def test_real_proof_reader_uses_only_mock_transport(self):
         import httpx
-        from cryptography.fernet import Fernet
 
-        key = Fernet.generate_key()
-        encrypted = Fernet(key).encrypt(b"test-access-token")
+        self.admin("PUT", "/admin/connections", {"amo": "test-access-token"})
 
         def handler(request):
             self.assertEqual(request.url.path, "/api/v4/leads/3")
@@ -440,17 +436,9 @@ class Designer(DesignerFixture):
 
         with (
             httpx.Client(transport=httpx.MockTransport(handler)) as client,
-            patch.dict(
-                os.environ,
-                {
-                    "CREDENTIALS_ENCRYPTION_KEY": key.decode(),
-                    "DESIGNER_AMO_TOKEN_ENCRYPTED": encrypted.decode(),
-                    "DESIGNER_AMO_URL": "https://sample.amocrm.ru",
-                },
-            ),
             patch("apps.proof.app.amocrm.httpx.Client", return_value=client),
         ):
-            self.assertEqual(read_lead(1, 3), {"id": 3})
+            self.assertEqual(read_lead(1, 3, self.db), {"id": 3})
 
     def test_designer_catalog_keeps_presentation_without_changing_proof(self):
         import httpx

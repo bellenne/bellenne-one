@@ -71,13 +71,15 @@
     `<label>${escape(text)}<input name="${key}" type="${type}" value="${escape(value)}" ${extra}></label>`;
   let settings,
     connections,
-    tab = "queue",
+    tab = location.hash === "#settings" ? "settings" : "queue",
     rows = [],
     filter = { state: "", mode: "", q: "" },
     version = 0,
     jobId;
-  function feedback(text = "", bad = false) {
-    const el = modal.open ? $("#dialog-feedback") : $("#feedback");
+  function feedback(text = "", bad = false, form) {
+    const el =
+      form?.querySelector('[role="status"]') ||
+      (modal.open ? $("#dialog-feedback") : $("#feedback"));
     el.hidden = !text;
     el.textContent = text;
     el.className = bad ? "bad" : "good";
@@ -217,6 +219,11 @@
   }
   function pipelines(catalog, routes) {
     const account = connections.account;
+    const canSync =
+      account &&
+      connections.amo_url &&
+      connections.connected.amo &&
+      !connections.needs_key;
     const groups = new Map();
     for (const status of [...catalog.statuses].sort(
       (a, b) => a.pipeline_sort - b.pipeline_sort || a.sort - b.sort,
@@ -225,7 +232,11 @@
       groups.get(status.pipeline_id).push(status);
     }
     const mapping = {};
-    view.innerHTML = `<article><div class="row"><h2>Воронки amoCRM</h2>${account ? '<button id="sync">Синхронизировать</button>' : "Укажите аккаунт amoCRM в окружении One"}</div>
+    view.innerHTML = `<article><div class="row"><h2>Воронки amoCRM</h2>${
+      canSync
+        ? '<button id="sync">Синхронизировать</button>'
+        : '<span>Для синхронизации подключите amoCRM.</span><button id="open-connections">Открыть настройки</button>'
+    }</div>
  <p>Синхронизация · ${stamp(catalog.synced_at)}</p><label>Карта полей для виджета<input id="mapping" readonly></label></article>`;
     const keys = {
       input_status: "Вход",
@@ -261,6 +272,61 @@
     $("#mapping").value = JSON.stringify(mapping);
   }
 
+  const secretLabels = {
+    amo: "Токен amoCRM",
+    webhook_secret: "Секрет входящего вебхука amoCRM",
+    disk: "Токен Яндекс Диска",
+    work: "Вебхук Mattermost · дизайнер",
+    technical: "Вебхук Mattermost · инциденты",
+  };
+  const webhookBase = location.origin + "/designer/webhooks/amocrm/";
+
+  function connectionFields() {
+    function secretField(key) {
+      const saved =
+        key === "webhook_secret"
+          ? connections.webhook
+          : connections.connected[key];
+      const attrs =
+        key === "webhook_secret"
+          ? 'maxlength="160" pattern="[A-Za-z0-9_\\-]{1,160}" title="Латинские буквы, цифры, дефис и знак подчёркивания"'
+          : "";
+      return `<div>${field(
+        key,
+        secretLabels[key],
+        "",
+        "password",
+        `autocomplete="new-password" ${attrs} placeholder="${saved ? "Задано · введите для замены" : "Не задано"}"`,
+      )}
+        ${saved ? `<label><input type="checkbox" name="remove_${key}" data-remove="${key}" aria-label="Удалить при сохранении · ${secretLabels[key]}"> Удалить при сохранении</label>` : ""}</div>`;
+    }
+    return `<h2>Подключения</h2>
+      <p>Настройки общие для всех пользователей One. Оставьте поля секретов пустыми, чтобы сохранить прежние значения.</p>
+      ${
+        connections.needs_key
+          ? `<p class="warn">Для восстановления подключений один раз введите прежний ключ шифрования One. Если ключ утерян, замените или удалите все сохранённые токены и вебхуки Mattermost.</p>
+        ${field("recovery_key", "Прежний ключ шифрования", "", "password", 'autocomplete="new-password"')}`
+          : ""
+      }
+      <div class="grid">
+        ${field("account", "ID аккаунта amoCRM", connections.account, "text", 'inputmode="numeric" maxlength="19" pattern="[1-9][0-9]*"')}
+        ${field("amo_url", "Адрес аккаунта amoCRM", connections.amo_url, "url", 'placeholder="https://company.amocrm.ru"')}
+        ${secretField("amo")}
+      </div>
+      ${connections.account ? "<p>Если меняете аккаунт или домен, замените или удалите токен и секрет вебхука amoCRM. Чтобы отключить amoCRM, очистите ID и адрес аккаунта.</p>" : ""}
+      <div class="grid">
+        ${secretField("webhook_secret")}
+        <div class="row">
+          <button type="button" id="generate-webhook">Создать секрет</button>
+          <button type="button" id="copy-webhook" disabled>Скопировать адрес вебхука</button>
+        </div>
+      </div>
+      <p>${escape(webhookBase)}…</p>
+      <p>Скопируйте адрес до сохранения и укажите его в amoCRM. После сохранения секрет нельзя посмотреть.</p>
+      <div class="grid">${["disk", "work", "technical"].map(secretField).join("")}</div>
+      <div class="row"><button type="submit">Сохранить подключения</button><span role="status" hidden></span></div>`;
+  }
+
   function config() {
     const c = settings.config;
     const params = {
@@ -273,7 +339,16 @@
       max_height_increase_cm: ["Рост высоты, см", 110],
       max_height_increase_percent: ["Рост высоты, %", 30],
     };
-    view.innerHTML = `<form id="config"><article><h2>Сетевые папки</h2>
+    view.innerHTML = `<article><form id="connections" method="post" autocomplete="off">${connectionFields()}</form></article>
+ <article><form id="limits"><h2>Лимиты файлов</h2>
+ <div class="grid">
+ ${field("artifact_limit", "Загрузка одного файла, байт", connections.artifact_limit, "number", 'min="1" max="134217727" step="1" required')}
+ ${field("unpacked_limit", "Суммарный размер файлов в ZIP после распаковки, байт", connections.unpacked_limit, "number", 'min="1" step="1" required')}
+ </div>
+ <p>Шлюз принимает до 128 МиБ на запрос, включая служебные данные.</p>
+ <div class="row"><button type="submit">Сохранить лимиты</button><span role="status" hidden></span></div>
+ </form></article>
+ <form id="config"><article><h2>Сетевые папки</h2>
  ${["test", "production"].map((m) => `<div class="grid">${["source_root", "output_root"].map((k) => field(m + "." + k, label(m) + " · " + (k === "source_root" ? "Исходники" : "Готовые заказы"), c[m]?.[k], "text", "required")).join("")}</div>`).join("")}
  <label><input type="checkbox" name="diagnostics" ${checked(c.diagnostics)}> Передавать в One миниатюры, кандидатов и диагностику</label></article>
  <article><h2>Обработка и связь</h2><div class="grid">
@@ -296,26 +371,8 @@
  ${field("timezone", "Часовой пояс", c.timezone || "Europe/Moscow", "text", "required")}</div>
  <div class="row"><label>Канал обновлений<select name="update_channel">${option("stable", "Стабильный", c.update_channel)}${option("preview", "Предварительный", c.update_channel)}</select></label>
  <label><input type="checkbox" name="check_updates" ${checked(c.check_updates)}> Проверять обновления после подключения установщика</label></div>
- <button class="primary">Сохранить настройки</button></article></form>
- <article><h2>Интеграции</h2><p>Аккаунт amoCRM · ${escape(connections.account) || "не задан"} · Входящий webhook ${connections.webhook ? "задан" : "не задан"}</p>
- <form id="connections" autocomplete="off"><div class="grid">
- ${Object.entries({
-   amo: "Токен amoCRM",
-   disk: "Токен Диска",
-   work: "Mattermost · дизайнер",
-   technical: "Mattermost · инциденты",
- })
-   .map(([k, t]) =>
-     field(
-       k,
-       t,
-       "",
-       "password",
-       `autocomplete="new-password" placeholder="${connections.connected[k] ? "Задано · введите для замены" : "Не задано"}"`,
-     ),
-   )
-   .join("")}</div>
- <button>Сохранить подключения</button></form></article>`;
+ <div class="row"><button class="primary">Сохранить настройки</button><span role="status" hidden></span></div>
+ </article></form>`;
   }
   function trial() {
     view.innerHTML = `<article><h2>Тестовое задание</h2><form id="trial"><div class="grid">
@@ -394,7 +451,23 @@
       modal.close();
       return load();
     }
-    if (d.tab) return load(d.tab);
+    const next = button.id === "open-connections" ? "settings" : d.tab;
+    if (next) {
+      if (next === "settings" && tab === next) return;
+      if (next === "settings" || location.hash === "#settings") {
+        history.replaceState(
+          null,
+          "",
+          next === "settings"
+            ? "#settings"
+            : location.pathname + location.search,
+        );
+      }
+      await load(next);
+      if (button.id === "open-connections")
+        $("#connections [name=account]")?.focus();
+      return;
+    }
     if (button.id === "refresh-job") return showJob(jobId);
     if (d.job) return showJob(d.job);
     if (d.state) {
@@ -444,6 +517,78 @@
     await load();
     feedback("Готово");
   }
+  function updateWebhookButtons(form) {
+    const secret = form.elements.webhook_secret;
+    $("#generate-webhook").disabled = secret.disabled;
+    $("#copy-webhook").disabled =
+      secret.disabled || !secret.value || !secret.validity.valid;
+  }
+  async function webhookAction(button) {
+    const form = button.form;
+    const secret = form.elements.webhook_secret;
+    if (button.id === "generate-webhook") {
+      secret.value = Array.from(
+        crypto.getRandomValues(new Uint8Array(32)),
+        (b) => b.toString(16).padStart(2, "0"),
+      ).join("");
+      updateWebhookButtons(form);
+      feedback(
+        "Секрет создан. Скопируйте адрес и сохраните подключения.",
+        false,
+        form,
+      );
+      return;
+    }
+    if (!secret.value || !secret.reportValidity()) return;
+    const address = webhookBase + secret.value;
+    try {
+      await navigator.clipboard.writeText(address);
+    } catch {
+      // The Clipboard API may be unavailable on an internal HTTP address.
+      const copy = (event) => {
+        event.clipboardData.setData("text/plain", address);
+        event.preventDefault();
+      };
+      document.addEventListener("copy", copy);
+      try {
+        if (!document.execCommand("copy"))
+          throw new Error(
+            "Разрешите копирование в браузере или откройте One по HTTPS.",
+          );
+      } finally {
+        document.removeEventListener("copy", copy);
+      }
+    }
+    feedback("Адрес вебхука скопирован. Сохраните подключения.", false, form);
+  }
+  async function saveConnections(form, values) {
+    const changes = {};
+    for (const key of ["account", "amo_url"]) {
+      const text = values[key].trim();
+      if (text !== connections[key]) changes[key] = text;
+    }
+    const disconnect =
+      connections.account && !values.account.trim() && !values.amo_url.trim();
+    if (
+      disconnect &&
+      !confirm("Отключить amoCRM и удалить токен и секрет вебхука?")
+    )
+      return;
+    for (const key of Object.keys(secretLabels)) {
+      if (disconnect && (key === "amo" || key === "webhook_secret")) continue;
+      if (values["remove_" + key]) changes[key] = null;
+      else if (values[key]?.trim()) changes[key] = values[key].trim();
+    }
+    if (values.recovery_key?.trim())
+      changes.recovery_key = values.recovery_key.trim();
+    if (!Object.keys(changes).length)
+      return feedback("Нет изменений", false, form);
+    const saved = await request("connections", "PUT", changes);
+    if (!form.isConnected) return;
+    connections = saved;
+    form.innerHTML = connectionFields();
+    feedback("Сохранено", false, form);
+  }
   async function submit(form) {
     const values = Object.fromEntries(new FormData(form));
     const active = (name) => values[name] === "on";
@@ -471,12 +616,22 @@
       await showJob(result.job_id);
       return;
     }
-    if (form.getAttribute("id") === "connections")
-      await request(
-        "connections",
-        "PUT",
-        Object.fromEntries(Object.entries(values).filter(([, v]) => v.trim())),
-      );
+    if (form.id === "connections") return saveConnections(form, values);
+    if (form.id === "limits") {
+      const limits = {};
+      for (const key of ["artifact_limit", "unpacked_limit"]) {
+        const n = Number(values[key]);
+        if (!Number.isSafeInteger(n))
+          throw new Error("Укажите целое число байт.");
+        if (n !== Number(form.elements[key].defaultValue)) limits[key] = n;
+      }
+      if (!Object.keys(limits).length)
+        return feedback("Нет изменений", false, form);
+      const saved = await request("connections", "PUT", limits);
+      for (const key of Object.keys(limits))
+        form.elements[key].defaultValue = saved[key];
+      return feedback("Сохранено", false, form);
+    }
     if (form.getAttribute("id") === "config") {
       const data = {};
       for (const m of ["test", "production"])
@@ -496,6 +651,7 @@
       data.diagnostics = active("diagnostics");
       data.check_updates = active("check_updates");
       await request("settings", "PUT", data);
+      return feedback("Сохранено", false, form);
     }
     if (form.dataset.route) {
       const route = { enabled: active("enabled") };
@@ -511,19 +667,32 @@
     feedback("Сохранено");
   }
   async function run(button, fn) {
+    const form = button?.form;
     if (button) button.disabled = true;
     try {
-      feedback();
+      feedback("", false, form);
       await fn();
     } catch (e) {
-      feedback(e.message, true);
+      feedback(e.message, true, form);
     } finally {
       if (button) button.disabled = false;
     }
   }
   root.addEventListener("click", (e) => {
     const button = e.target.closest("button");
-    if (button && !button.form) run(button, () => action(button));
+    if (button?.form?.id === "connections" && button.type === "button") {
+      run(button, () => webhookAction(button));
+    } else if (button && !button.form) run(button, () => action(button));
+  });
+  root.addEventListener("input", (e) => {
+    const input = e.target,
+      form = input.form;
+    if (!form?.querySelector('[role="status"]')) return;
+    feedback("", false, form);
+    if (form.id !== "connections") return;
+    if (input.dataset.remove)
+      form.elements[input.dataset.remove].disabled = input.checked;
+    updateWebhookButtons(form);
   });
   root.addEventListener("submit", (e) => {
     e.preventDefault();

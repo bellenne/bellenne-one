@@ -1,5 +1,4 @@
 import json
-import os
 import tempfile
 import threading
 import time
@@ -219,7 +218,6 @@ class LocalOne:
 class OneFixture(Base):
     def setUp(self):
         super().setUp()
-        self.enterContext(patch.dict(os.environ, {"DESIGNER_ADMIN_USER_ID": "10"}))
         self.now = date(5, 15)
         self.app = create_app(self.folder / "one", clock=lambda: self.now, poll=False)
         self.one = self.enterContext(TestClient(self.app))

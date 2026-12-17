@@ -112,7 +112,7 @@ def send_one(database, clock=time.time):
             "UPDATE designer_messages SET state='unknown' WHERE state='running' AND retry_at<=?", (now,)
         )
         row = db.execute(
-            """SELECT m.*,j.lead_id FROM designer_messages m LEFT JOIN designer_jobs j ON j.id=m.job_id
+            """SELECT m.*,j.lead_id,j.account_id FROM designer_messages m LEFT JOIN designer_jobs j ON j.id=m.job_id
             WHERE m.state='pending' AND m.retry_at<=? AND (m.job_id IS NULL OR j.mode='production')
             AND NOT EXISTS (SELECT 1 FROM designer_messages p WHERE p.incident_id=m.incident_id
                 AND p.id<m.id AND p.state!='done')
@@ -121,6 +121,7 @@ def send_one(database, clock=time.time):
         ).fetchone()
         if not row:
             return False
+        integration = connections.settings(db)
         db.execute(
             "UPDATE designer_messages SET state='running',attempts=attempts+1,retry_at=? WHERE id=?",
             (now + 120, row["id"]),
@@ -128,8 +129,8 @@ def send_one(database, clock=time.time):
     state = "done"
     try:
         body = row["body"]
-        if row["lead_id"]:
-            body += f"\n{connections.amo_base()}/leads/detail/{row['lead_id']}"
+        if row["lead_id"] and str(row["account_id"]) == integration["account"]:
+            body += f"\n{integration['amo_url']}/leads/detail/{row['lead_id']}"
         connections.send_message(database, row["channel"], body)
     except (
         httpx.ReadError,

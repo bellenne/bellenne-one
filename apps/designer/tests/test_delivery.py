@@ -1,11 +1,9 @@
 import json
-import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import httpx
-from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from test_server import ADMIN, DesignerFixture, archive, field, result, sha, spec
 
@@ -18,15 +16,6 @@ from apps.designer.app.main import create_app
 class Delivery(DesignerFixture):
     def setUp(self):
         super().setUp()
-        self.enterContext(
-            patch.dict(
-                os.environ,
-                {
-                    "DESIGNER_AMO_URL": "https://sample.amocrm.ru",
-                    "CREDENTIALS_ENCRYPTION_KEY": Fernet.generate_key().decode(),
-                },
-            )
-        )
         self.amo = self.enterContext(
             patch.object(connections, "amo_client")
         ).return_value.__enter__.return_value
@@ -321,9 +310,9 @@ class Delivery(DesignerFixture):
                     0
                 ],
             )
-        self.assertEqual(
-            self.client.get("/admin/connections", headers={"X-Bellenne-User-Id": "9"}).status_code, 403
-        )
+        other = self.client.get("/admin/connections", headers={"X-Bellenne-User-Id": "9"})
+        self.assertEqual(other.json(), response)
+        self.assertNotIn("private-disk-token", other.text)
         self.assertEqual(
             self.client.put(
                 "/admin/connections", json={"technical": "http://x"}, headers=ADMIN

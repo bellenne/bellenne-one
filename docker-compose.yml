@@ -41,8 +41,6 @@ services:
       context: .
       dockerfile: apps/shell/Dockerfile
     container_name: bellenneone-shell
-    environment:
-      DESIGNER_ADMIN_USER_ID: "${DESIGNER_ADMIN_USER_ID:-}"
     restart: unless-stopped
     init: true
     expose:
@@ -133,18 +131,6 @@ services:
       dockerfile: apps/designer/Dockerfile
     restart: unless-stopped
     init: true
-    environment:
-      DESIGNER_ADMIN_USER_ID: "${DESIGNER_ADMIN_USER_ID:-}"
-      DESIGNER_WEBHOOK_SHA256: "${DESIGNER_WEBHOOK_SHA256:-}"
-      DESIGNER_AMO_ACCOUNT_ID: "${DESIGNER_AMO_ACCOUNT_ID:-}"
-      DESIGNER_AMO_URL: "${DESIGNER_AMO_URL:-}"
-      DESIGNER_AMO_TOKEN_ENCRYPTED: "${DESIGNER_AMO_TOKEN_ENCRYPTED:-}"
-      DESIGNER_DISK_TOKEN_ENCRYPTED: "${DESIGNER_DISK_TOKEN_ENCRYPTED:-}"
-      DESIGNER_WORK_WEBHOOK_ENCRYPTED: "${DESIGNER_WORK_WEBHOOK_ENCRYPTED:-}"
-      DESIGNER_TECH_WEBHOOK_ENCRYPTED: "${DESIGNER_TECH_WEBHOOK_ENCRYPTED:-}"
-      CREDENTIALS_ENCRYPTION_KEY: "${CREDENTIALS_ENCRYPTION_KEY:-}"
-      DESIGNER_ARTIFACT_LIMIT: "${DESIGNER_ARTIFACT_LIMIT:-125829120}"
-      DESIGNER_UNPACKED_LIMIT: "${DESIGNER_UNPACKED_LIMIT:-268435456}"
     volumes:
       - designer_data:/data
     expose:
