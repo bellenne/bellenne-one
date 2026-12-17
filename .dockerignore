@@ -5,6 +5,8 @@
 **/__pycache__
 **/*.pyc
 **/tests
+!apps/designer/tests
+!apps/designer/tests/**
 !apps/nest/tests
 !apps/nest/tests/**
 !apps/proof/tests

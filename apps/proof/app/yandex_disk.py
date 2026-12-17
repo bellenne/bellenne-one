@@ -160,11 +160,11 @@ class YandexDiskClient:
             raise RuntimeError(f"Яндекс.Диск: {operation} вернула неподдерживаемый метод {method}.")
         return value
 
-    def upload(self, path: str, file_obj: BinaryIO) -> None:
+    def upload(self, path: str, file_obj: BinaryIO, *, overwrite: bool = True) -> None:
         response = self.client.get(
             f"{YANDEX_DISK_API_URL}/resources/upload",
             headers=self.headers,
-            params={"path": path, "overwrite": "true"},
+            params={"path": path, "overwrite": "true" if overwrite else "false"},
         )
         payload = self._json(response, "получение URL загрузки")
         upload_url = self._safe_upload_url(payload.get("href"))

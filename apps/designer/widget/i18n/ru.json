@@ -1,0 +1,8 @@
+{
+  "widget": {
+    "name": "Автодизайн",
+    "short_description": "Макеты фотообоев в BellenneOne",
+    "description": "Подготовьте задание для BellenneDesigner. После сохранения вручную переведите сделку во входной статус."
+  },
+  "settings": {"field_map": "Карта полей ТЗ из раздела «Воронки» BellenneOne"}
+}

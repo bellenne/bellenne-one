@@ -1,6 +1,6 @@
 # BellenneOne
 
-BellenneOne объединяет семь самостоятельных продуктов за одним адресом и одной авторизацией:
+BellenneOne объединяет восемь продуктов за одним адресом и одной авторизацией.
 
 - `/` — отдельная оболочка BellenneOne с описанием модулей;
 - `/settings` — общий центр настроек;
@@ -9,11 +9,11 @@ BellenneOne объединяет семь самостоятельных про�
 - `/vector/` — BellenneVector;
 - `/nest/` — BellenneNest, конфигурация и аудит API раскладки.
 - `/proof/` — BellenneProof, оркестрация производственных заданий, Workers и доставки результатов.
-
+- `/designer/` — BellenneDesigner («Автодизайн»), очередь подготовки макетов и история заказов.
 - `/folio/` — BellenneFolio, чаты Ozon, сценарии и подготовка брифов.
 - `/parity/` — BellenneParity, сопоставление товаров, расхождения и история цен WB/Ozon.
 
-Снаружи публикуется только nginx-шлюз. Shell, семь продуктовых сервисов и workers Folio/Parity доступны только во внутренней Docker-сети.
+Снаружи публикуется только nginx-шлюз. Shell, восемь продуктовых сервисов и workers Folio/Parity доступны только во внутренней Docker-сети. Воркер Designer работает отдельно в Windows и сам подключается к шлюзу.
 
 Folio входит в Compose-проект `bellenneone`: контейнеры `bellenneone-folio` и `bellenneone-folio-worker`. Существующий аккаунт Bellenne с числовым ID из `FOLIO_ADMIN_USER_ID` получает роль администратора Folio. Доступ существующих аккаунтов к Folio и роли `admin`/`manager` настраиваются в интерфейсе модуля. API-ключ Ozon и N часов также настраиваются в кабинете Folio. См. [инструкцию Folio](docs/FOLIO_IMPLEMENTATION.md).
 
@@ -41,6 +41,7 @@ docker compose up -d --build
 - `vector_data` — рекламная статистика и ключ шифрования Vector.
 - `nest_data` — пользовательские конфигурации Nest и история API-запросов.
 - `proof_data` — очередь, события, настройки интеграций и неизменяемые результаты Proof.
+- `designer_data` — база Designer, очередь, настройки, история и артефакты. Полноразмерные макеты хранит Windows-воркер в настроенном сетевом каталоге.
 - `folio_data` — база Folio, приватные вложения и ключ шифрования; общий для API и worker.
 - `parity_data` — каталог, связи, снимки цен, очередь и ключ шифрования Parity; общий для API и worker.
 
@@ -52,10 +53,16 @@ docker compose up -d --build
 
 ```powershell
 docker compose ps
-docker compose logs --tail 100 gateway shell pulse echo vector nest proof folio folio-worker parity parity-worker
+docker compose logs --tail 100 gateway shell pulse echo vector nest proof designer folio folio-worker parity parity-worker
 ```
 
-Девять HTTP-сервисов должны иметь состояние `healthy`, а `folio-worker` и `parity-worker` — `running` (без HTTP healthcheck). Проверка шлюза доступна на `/gateway-health`.
+Десять HTTP-сервисов должны иметь состояние `healthy`, а `folio-worker` и `parity-worker` — `running` (без HTTP healthcheck). Проверка шлюза доступна на `/gateway-health`.
+
+## BellenneDesigner
+
+Укажите в `.env` числовой `DESIGNER_ADMIN_USER_ID` существующего аккаунта Pulse. Только этот пользователь увидит «Автодизайн» в Shell и получит доступ к панели. Если ID пуст, панель закрыта. После изменения ID пересоздайте `shell` и `designer`. При обновлении существующей установки перезагрузите также конфигурацию nginx в `gateway`.
+
+Для тестового запуска задайте отдельные сетевые каталоги в настройках Designer и зарегистрируйте воркер в режиме `test`. Установите [воркер на Windows](workers/designer/README.md) и создайте тестовое задание. Инструкции по подключению amoCRM, Яндекс Диска и Mattermost и установке [виджета](apps/designer/widget) приведены в [руководстве Designer](apps/designer/README.md).
 
 ## BellenneParity
 

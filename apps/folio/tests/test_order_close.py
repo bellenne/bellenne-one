@@ -101,6 +101,18 @@ class OrderCloseTest(unittest.TestCase):
         self.assertEqual(record["status"], "closed")
         self.assertTrue(record["order_closed_at"])
 
+    def test_order_details_show_mes_order_tasks_and_layouts(self):
+        _, _, chat, _ = self.setup_mes()
+        self.assertNotIn("Задание MES", self.client.get(f"/chats/{chat}", headers=self.manager).text)
+        self.resume(chat, "hook")
+        self.tick(httpx.Response(202, json={"accepted": True, "external_order_id": "23161", "print_files": [
+            {"serial": 1, "instance_code": "FOLIO-P1-I001-X19", "layout_key": "ПРТ-003_X19_PAINTING",
+             "filename": "ПРТ-003_X19_PAINTING.jpg"}]}))
+        page = self.client.get(f"/chats/{chat}", headers=self.manager).text
+        self.assertIn("<dt>Заказ MES</dt><dd>№23161</dd>", page)
+        self.assertIn("<dt>Задание MES</dt><dd>FOLIO-P1-I001-X19</dd>", page)
+        self.assertIn("<dt>Макет MES</dt><dd>ПРТ-003_X19_PAINTING</dd>", page)
+
     def test_refused_delivery_does_not_close(self):
         instance, _, chat, _ = self.setup_mes()
         self.resume(chat, "hook")

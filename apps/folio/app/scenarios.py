@@ -1217,6 +1217,16 @@ def advance(con, instance_id, reply=None, *, simulate_external=False):
         _mark_order_closed(con, instance_id, chat["id"], "system")
 
 
+def mes_details(con, instance_id):
+    """What MES returned on acceptance: its order, task numbers and layout names."""
+    row = con.execute("SELECT external_order_id,print_files FROM order_webhook_actions "
+                      "WHERE instance_id=? AND state='sent' ORDER BY created_at LIMIT 1", (instance_id,)).fetchone()
+    if not row:
+        return None
+    files = json.loads(row["print_files"]) if row["print_files"] else []
+    return {"order_id": row["external_order_id"], "files": sorted(files, key=lambda entry: entry["serial"])}
+
+
 def mes_accepted(con, instance_id):
     return bool(con.execute("SELECT 1 FROM order_webhook_actions WHERE instance_id=? AND state='sent' LIMIT 1",
                             (instance_id,)).fetchone())

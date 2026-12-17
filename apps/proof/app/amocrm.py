@@ -716,7 +716,7 @@ class AmoClient:
             raise RuntimeError("amoCRM did not return the created note.")
         return notes[0]
 
-    def load_catalog(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def load_catalog(self, *, presentation: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         def load_pages(path: str, collection_name: str) -> list[dict[str, Any]]:
             collected: list[dict[str, Any]] = []
             for page in range(1, 101):
@@ -748,6 +748,8 @@ class AmoClient:
                         "name": status.get("name", ""),
                         "pipeline_id": pipeline.get("id"),
                         "pipeline_name": pipeline.get("name", ""),
+                        **({"color": status.get("color"), "sort": status.get("sort"),
+                            "pipeline_sort": pipeline.get("sort")} if presentation else {}),
                     })
         return fields, statuses
 

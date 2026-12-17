@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -20,6 +21,8 @@ def shared_context(request: Request, *, active: str, title: str) -> dict[str, ob
     return {
         "request": request,
         "active": active,
+        "designer_admin": request.headers.get("X-Bellenne-User-Id", "") == os.getenv("DESIGNER_ADMIN_USER_ID")
+        and bool(os.getenv("DESIGNER_ADMIN_USER_ID")),
         "title": title,
         "username": unquote(request.headers.get("X-Bellenne-Username", ""))
         or "Пользователь",

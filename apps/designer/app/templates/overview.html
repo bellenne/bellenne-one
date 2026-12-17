@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block content %}
+<link rel="stylesheet" href="/designer/ui/designer.css">
+<section id="designer" data-token="{{ platform_csrf_token }}">
+  <header class="d-head"><h1 class="page-title">Автодизайн</h1>
+    <button id="refresh">Обновить</button><button id="pause"></button>
+    <button class="primary" data-tab="trial">Тестовое задание</button>
+  </header>
+  <nav aria-label="Автодизайн">
+    <button data-tab="queue">Очередь</button><button data-tab="workers">Воркеры</button>
+    <button data-tab="pipelines">Воронки</button><button data-tab="settings">Настройки</button>
+    <button data-tab="events">Инциденты и доставка</button>
+  </nav>
+  <p id="feedback" role="status" hidden></p>
+  <div id="view">Загрузка…</div>
+  <dialog><header class="d-head"><h2>Карточка задания</h2><button id="refresh-job">Обновить</button><button data-close>Закрыть</button></header>
+    <div id="detail"></div>
+  </dialog>
+</section>
+<script src="/designer/ui/designer.js" defer></script>
+{% endblock %}

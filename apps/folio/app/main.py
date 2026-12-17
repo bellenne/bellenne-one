@@ -467,6 +467,7 @@ def inbox(
             mes_failures=mes_failures,
             mockup_choices=scenarios.mockup_choices(con, instance) if chat and instance else None,
             mes_accepted=scenarios.mes_accepted(con, instance["id"]) if chat and instance else False,
+            mes_details=scenarios.mes_details(con, instance["id"]) if chat and instance else None,
             closed=closed,
             queue_ahead=scenarios.queue_ahead(con, chat_id) if chat and instance else None,
             queue_behind=scenarios.queue_behind(con, chat_id) if chat and instance else [],

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=70"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bellenne-designer-worker"
+version = "0.6.0"
+requires-python = ">=3.12"
+dependencies = [
+  "pyvips==3.2.0", "pyvips-binary==8.18.8", "numpy==2.5.5", "opencv-python-headless==5.1.0.95",
+  "httpx==0.28.1", "Pillow==12.3.0", "rapidfuzz==3.14.7",
+  "tzdata==2026.6", "PySide6-Essentials==6.12.1", "pywin32==312; sys_platform=='win32'"
+]
+
+[project.scripts]
+designer-worker = "designer_worker.service:main"
+
+[project.gui-scripts]
+designer-monitor = "designer_worker.gui:main"
+
+[tool.setuptools]
+packages = ["designer_worker"]

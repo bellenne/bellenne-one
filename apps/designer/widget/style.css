@@ -1,0 +1,72 @@
+.bd-hidden,
+#bellenne-designer [hidden] {
+  display: none !important;
+}
+#bellenne-designer {
+  font:
+    14px/1.45 Arial,
+    sans-serif;
+  color: inherit;
+  padding: 8px 0;
+}
+#bellenne-designer fieldset {
+  border: 1px solid #98a8bf66;
+  padding: 10px 12px;
+  border-radius: 10px;
+  margin-bottom: 14px;
+  min-width: 0;
+}
+#bellenne-designer legend {
+  padding: 0 6px;
+  font-weight: 600;
+}
+#bellenne-designer label {
+  display: block;
+  margin-bottom: 9px;
+  min-width: 0;
+  flex: 1;
+}
+#bellenne-designer fieldset div {
+  display: flex;
+  gap: 9px;
+}
+#bellenne-designer input:not([type="checkbox"]),
+#bellenne-designer select {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 4px;
+  padding: 8px;
+  border: 1px solid #adb8c9;
+  border-radius: 6px;
+  background: #fff;
+  color: #15223c;
+}
+#bellenne-designer button {
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  border: none;
+  color: #3559ae;
+  background: #edf2fc;
+  border-radius: 7px;
+  padding: 8px 10px;
+}
+#bellenne-designer [data-add],
+#bellenne-designer [data-save] {
+  width: 100%;
+  margin-top: 6px;
+}
+#bellenne-designer [data-remove] {
+  margin-left: auto;
+  color: #ae3541;
+  background: transparent;
+}
+#bellenne-designer [data-save] {
+  background: #5747cf;
+  color: white;
+}
+#bellenne-designer p {
+  margin-top: 10px;
+  overflow-wrap: anywhere;
+}
