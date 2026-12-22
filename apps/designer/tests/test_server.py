@@ -455,11 +455,41 @@ class Designer(DesignerFixture):
         self.assertTrue(consume_one(db, self.crm, lambda: self.now))
         self.assertEqual(len(self.admin("GET", "/admin/jobs")), 1)
 
-    def test_settings_reject_overlapping_roots(self):
-        invalid = dict(
-            CONFIG, test=dict(CONFIG["test"], output_root=CONFIG["production"]["output_root"] + "\\child")
-        )
-        self.assertEqual(self.client.put("/admin/settings", headers=ADMIN, json=invalid).status_code, 422)
+    def test_shared_and_nested_roots_reach_both_workers(self):
+        roots = {"source_root": r"\\nas\Исходники\Фотообои", "output_root": r"\\nas\Дизайн\Макеты (опт)"}
+        child = {key: value + r"\1" for key, value in roots.items()}
+        workers = {mode: self.worker(mode, mode) for mode in ("test", "production")}
+        for test, production in ((roots, roots), (roots, child), (child, roots)):
+            self.admin("PUT", "/admin/settings", dict(CONFIG, test=test, production=production))
+            for mode, expected in (("test", test), ("production", production)):
+                config = self.client.get(API + "/config", headers=workers[mode]).json()
+                self.assertEqual(config["mode"], mode)
+                self.assertEqual({key: config[key] for key in expected}, expected)
+
+    def test_shared_output_separates_test_from_real_order(self):
+        shared = {key: value.upper() + "\\" for key, value in CONFIG["production"].items()}
+        self.admin("PUT", "/admin/settings", dict(CONFIG, test=shared))
+        live = self.ingest(spec(), lead=123)
+        trial = self.admin("POST", "/admin/test-jobs", {"order_number": "123", "spec": spec()})["job_id"]
+        self.assertEqual(self.detail(trial)["order_number"], "TEST-123")
+        self.assertEqual(self.detail(live)["order_number"], "123")
+        self.assertEqual(self.claim(self.worker("test", "trial"))["order_number"], "TEST-123")
+        self.assertEqual(self.claim(self.worker("production", "live"))["order_number"], "123")
+
+    def test_separate_test_output_keeps_numeric_order(self):
+        trial = self.admin("POST", "/admin/test-jobs", {"order_number": "123", "spec": spec()})["job_id"]
+        self.assertEqual(self.detail(trial)["order_number"], "123")
+
+    def test_settings_reject_writes_inside_sources_and_invalid_paths(self):
+        for output in (
+            CONFIG["test"]["source_root"],
+            CONFIG["production"]["source_root"] + r"\child",
+            r"\\sandbox\out\..\source",
+            r"C:\output",
+        ):
+            invalid = dict(CONFIG, test=dict(CONFIG["test"], output_root=output))
+            response = self.client.put("/admin/settings", headers=ADMIN, json=invalid)
+            self.assertEqual(response.status_code, 422, output)
 
     def test_real_proof_reader_uses_only_mock_transport(self):
         import httpx

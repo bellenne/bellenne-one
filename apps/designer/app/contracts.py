@@ -105,9 +105,28 @@ class Route(Contract):
         return self
 
 
+def roots_overlap(first: str, second: str) -> bool:
+    left, right = PureWindowsPath(first), PureWindowsPath(second)
+    return left.is_relative_to(right) or right.is_relative_to(left)
+
+
 class Roots(Contract):
     source_root: str
     output_root: str
+
+    @field_validator("source_root", "output_root")
+    @classmethod
+    def validate_unc(cls, value):
+        path = PureWindowsPath(value)
+        if (
+            not path.drive.startswith("\\\\")
+            or path.drive.startswith(("\\\\?", "\\\\."))
+            or ".." in path.parts
+        ):
+            raise ValueError("UNC share required")
+        for part in path.parts[1:]:
+            component(part)
+        return value
 
 
 class Settings(Contract):
@@ -138,7 +157,7 @@ class Settings(Contract):
         return normalize_disk_root(value)
 
     @model_validator(mode="after")
-    def separate(self):
+    def validate_settings(self):
         from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
         try:
@@ -149,21 +168,10 @@ class Settings(Contract):
             raise ValueError("Indexing starts on a weekend night")
         if self.heartbeat_seconds >= self.lease_seconds:
             raise ValueError("heartbeat must be shorter than lease")
-        paths = []
-        for mode in (self.production, self.test):
-            for value in (mode.source_root, mode.output_root):
-                p = PureWindowsPath(value)
-                if (
-                    not p.drive.startswith("\\\\")
-                    or p.drive.startswith(("\\\\?", "\\\\."))
-                    or ".." in p.parts
-                ):
-                    raise ValueError("UNC share required")
-                for part in p.parts[1:]:
-                    component(part)
-                if any(p == prev or p in prev.parents or prev in p.parents for prev in paths):
-                    raise ValueError("Independent source and output roots required for each mode")
-                paths.append(p)
+        for source in (self.test.source_root, self.production.source_root):
+            for output in (self.test.output_root, self.production.output_root):
+                if roots_overlap(source, output):
+                    raise ValueError("Папки исходников и готовых заказов должны быть раздельными.")
         return self
 
 

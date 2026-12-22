@@ -240,7 +240,7 @@ def check_admin(browser, client):
     assert page.input_value("#connections [name=webhook_secret]") == webhook
     for mode in ("production", "test"):
         for key in ("source_root", "output_root"):
-            page.fill(f'input[name="{mode}.{key}"]', f"\\\\synthetic\\{mode}-{key}")
+            page.fill(f'input[name="{mode}.{key}"]', f"\\\\synthetic\\{key}")
     page.click("#connections button[type=submit]")
     page.locator("#connections").get_by_text("Сохранено", exact=True).wait_for()
     assert page.is_disabled("#copy-webhook")
@@ -251,6 +251,9 @@ def check_admin(browser, client):
     page.locator("#config").get_by_text("Сохранено", exact=True).wait_for()
     page.reload()
     page.wait_for_selector("#connections")
+    for mode in ("production", "test"):
+        for key in ("source_root", "output_root"):
+            assert page.input_value(f'input[name="{mode}.{key}"]') == f"\\\\synthetic\\{key}"
     assert page.input_value("#connections [name=account]") == "1"
     assert page.input_value("#connections [name=amo_url]") == "https://sample.amocrm.ru"
     assert page.input_value("#limits [name=artifact_limit]") == "1048576"

@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from apps.proof.app.amocrm import custom_field_value
 
 from .connections import amo_client
-from .contracts import Spec
+from .contracts import Spec, roots_overlap
 from .db import digest, encode
 
 
@@ -80,9 +80,14 @@ def create_job(db, mode, order, spec, raw, route, account=None, lead=None, outco
         if pending:
             return pending["id"]
     config = snapshot(db, mode)
+    settings = json.loads(db.execute("SELECT config FROM designer_settings").fetchone()[0])
     if mode == "production":
-        settings = json.loads(db.execute("SELECT config FROM designer_settings").fetchone()[0])
         route = dict(route, disk_root=settings.get("disk_root", "amoCRM/Сделки"))
+    elif order.isdecimal() and not route.get("search_only"):
+        # Production folders use decimal amoCRM lead IDs. Keep test revisions separate.
+        production_root = settings.get("production", {}).get("output_root")
+        if production_root and roots_overlap(config["output_root"], production_root):
+            order = f"TEST-{order}"
     order_key = unicodedata.normalize("NFC", order).casefold()
     job = db.execute(
         """INSERT INTO designer_jobs(account_id,lead_id,order_number,order_key,mode,request_id,spec_hash,
