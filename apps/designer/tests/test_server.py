@@ -448,17 +448,21 @@ class Designer(DesignerFixture):
         status = {"id": 10, "name": "New", "sort": 1, "color": "#06B6D4"}
         pipeline = {"id": 2, "name": "Orders", "sort": 3, "_embedded": {"statuses": [status]}}
 
+        field = {"id": 60, "name": "ТЗ", "type": "textarea"}
+        storage = field | {"code": "BELLENNE_DESIGNER_DATA"}
+
         def handler(request):
-            resources = {"custom_fields": [], "pipelines": [pipeline]}
+            resources = {"custom_fields": [storage], "pipelines": [pipeline]}
             key = request.url.path.rsplit("/", 1)[-1]
             return httpx.Response(200, json={"_embedded": {key: resources[key]}})
 
         with httpx.Client(transport=httpx.MockTransport(handler)) as client:
             amo = AmoClient("https://sample.amocrm.ru", "test", timeout_seconds=1, client=client)
             basic = {"id": 10, "name": "New", "pipeline_id": 2, "pipeline_name": "Orders"}
-            self.assertEqual(amo.load_catalog(), ([], [basic]))
+            self.assertEqual(amo.load_catalog(), ([field], [basic]))
             with patch("apps.designer.app.connections.amo_client", return_value=amo):
                 result = self.admin("POST", "/admin/catalog/1/sync")
+            self.assertEqual(result["fields"], [storage])
             self.assertEqual(result["statuses"], [basic | status | {"pipeline_sort": 3}])
 
     def test_simultaneous_intake_and_snapshot(self):

@@ -1,5 +1,6 @@
 define(["jquery"], function ($) {
   "use strict";
+  const defaultFieldCode = "BELLENNE_DESIGNER_DATA";
   const cropLabels = {
     auto: "Авто",
     center: "По центру",
@@ -19,10 +20,10 @@ define(["jquery"], function ($) {
     panel_width: null,
   });
   const leadId = () => String(APP.data.current_card?.id || "");
-  const api = (method, id, payload) =>
+  const api = (method, path, payload) =>
     new Promise((resolve, reject) => {
       const options = {
-        url: "/api/v4/leads/" + id,
+        url: "/api/v4/leads/" + path,
         type: method,
         dataType: "json",
         headers: { "X-Requested-With": "XMLHttpRequest" },
@@ -33,15 +34,89 @@ define(["jquery"], function ($) {
           data: JSON.stringify(payload),
         });
       $.ajax(options)
-        .done(resolve)
-        .fail(() =>
-          reject(
-            new Error(
-              "Ошибка amoCRM. Проверьте соединение и повторите сохранение.",
-            ),
-          ),
-        );
+        .done((data, _, xhr) => resolve(xhr.status === 204 ? null : data))
+        .fail((xhr) => {
+          const error = new Error(
+            "Ошибка amoCRM. Проверьте соединение и права доступа.",
+          );
+          error.status = xhr.status;
+          reject(error);
+        });
     });
+
+  function storageSettings(settings) {
+    const code = String(settings.storage_field_code || "")
+      .trim()
+      .toUpperCase();
+    // Older installations can still supply the saved per-pipeline IDs.
+    if (!code && settings.field_map?.trim()) {
+      const mapping = JSON.parse(settings.field_map);
+      if (!mapping || typeof mapping !== "object" || Array.isArray(mapping))
+        throw new Error("Проверьте прежние настройки полей ТЗ.");
+      if (Object.keys(mapping).length) return { mapping };
+    }
+    if (code && !/^[A-Z][A-Z0-9_]{2,63}$/.test(code))
+      throw new Error(
+        "Проверьте код служебного поля. Допустимы латинские буквы, цифры и подчёркивания.",
+      );
+    if (code === "BELLENNE_PROOF_DATA")
+      throw new Error("Это поле цветопроб. Укажите код поля Автодизайна.");
+    return { code: code || defaultFieldCode };
+  }
+
+  async function findField(code) {
+    let found;
+    for (let page = 1; page <= 100; page++) {
+      const data = await api("GET", "custom_fields?limit=250&page=" + page);
+      if (data === null) return found;
+      const fields = data?._embedded?.custom_fields;
+      if (!Array.isArray(fields))
+        throw new Error("Не удалось прочитать список полей amoCRM.");
+      for (const field of fields) {
+        if (field.code !== code) continue;
+        if (
+          found ||
+          field.type !== "textarea" ||
+          !Number.isSafeInteger(field.id) ||
+          field.id < 1
+        )
+          throw new Error(
+            "Для " + code + " требуется одно многострочное поле сделки.",
+          );
+        found = field.id;
+      }
+      if (!data._links?.next) return found;
+    }
+    throw new Error("Не удалось загрузить все поля сделки.");
+  }
+
+  async function ensureField(code) {
+    const existing = await findField(code);
+    if (existing) return existing;
+    try {
+      await api("POST", "custom_fields", [
+        {
+          name: "BellenneDesigner: ТЗ на макеты",
+          code,
+          type: "textarea",
+          is_api_only: true,
+        },
+      ]);
+    } catch (error) {
+      // Another installer may have created it, or the response may have been lost.
+      const recovered = await findField(code);
+      if (recovered) return recovered;
+      if (error.status === 403)
+        throw new Error(
+          "Для создания поля ТЗ откройте сделку под администратором amoCRM.",
+        );
+      throw error;
+    }
+    const created = await findField(code);
+    if (!created)
+      throw new Error("amoCRM не подтвердила создание поля " + code + ".");
+    return created;
+  }
 
   function layout(row) {
     if (typeof row.query !== "string" || !row.query.trim())
@@ -73,6 +148,24 @@ define(["jquery"], function ($) {
 
   return function DesignerWidget() {
     const self = this;
+    let fieldLookup;
+    function storageField(settings, pipelineId) {
+      if (settings.mapping) {
+        const legacyId = Number(settings.mapping[pipelineId]);
+        if (!Number.isSafeInteger(legacyId) || legacyId < 1)
+          throw new Error("Для этой воронки не настроено поле ТЗ.");
+        return legacyId;
+      }
+      const code = settings.code;
+      if (fieldLookup?.code !== code) {
+        const promise = ensureField(code).catch((error) => {
+          if (fieldLookup?.promise === promise) fieldLookup = null;
+          throw error;
+        });
+        fieldLookup = { code, promise };
+      }
+      return fieldLookup.promise;
+    }
     let root,
       id,
       pipeline,
@@ -207,16 +300,17 @@ define(["jquery"], function ($) {
       const container = (root = document.getElementById("bellenne-designer"));
       if (!container) return;
       try {
-        id = leadId();
-        if (!/^[1-9]\d*$/.test(id))
+        const cardId = leadId();
+        if (!/^[1-9]\d*$/.test(cardId))
           throw new Error("Сначала сохраните сделку.");
-        const lead = await api("GET", id);
-        if (root !== container || leadId() !== id) return;
+        const settings = storageSettings(self.get_settings());
+        const lead = await api("GET", cardId);
+        if (root !== container || leadId() !== cardId) return;
+        const fieldId = await storageField(settings, lead.pipeline_id);
+        if (root !== container || leadId() !== cardId) return;
+        id = cardId;
         pipeline = lead.pipeline_id;
-        const mapping = JSON.parse(self.get_settings().field_map);
-        field = Number(mapping[pipeline]);
-        if (!Number.isSafeInteger(field) || field < 1)
-          throw new Error("Для этой воронки не настроено поле ТЗ.");
+        field = fieldId;
         original = value(lead);
         stored = original.trim() ? JSON.parse(original) : null;
         pending = null;
@@ -262,7 +356,7 @@ define(["jquery"], function ($) {
         if (root === container)
           container.textContent =
             error instanceof SyntaxError
-              ? "Проверьте карту полей и JSON задания."
+              ? "Проверьте настройки виджета и сохранённое ТЗ."
               : error.message;
       }
     }
@@ -297,7 +391,15 @@ define(["jquery"], function ($) {
         return true;
       },
       settings: () => true,
-      onSave: () => true,
+      onSave() {
+        try {
+          const settings = storageSettings(self.get_settings());
+          if (settings.code) storageField(settings).catch(() => {});
+        } catch {
+          // Card initialization reports configuration errors and retries failed lookups.
+        }
+        return true;
+      },
       bind_actions: () => true,
       leads: { selected: () => true },
     };

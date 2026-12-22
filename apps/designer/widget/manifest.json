@@ -2,11 +2,11 @@
   "widget": {
     "name": "widget.name", "description": "widget.description",
     "short_description": "widget.short_description",
-    "version": "1.0.0", "interface_version": 2, "init_once": false,
+    "version": "1.1.0", "interface_version": 2, "init_once": false,
     "locale": ["ru"], "installation": true
   },
   "locations": ["lcard-1", "settings"],
   "settings": {
-    "field_map": {"name": "settings.field_map", "type": "text", "required": true}
+    "storage_field_code": {"name": "settings.storage_field_code", "type": "text", "required": false}
   }
 }

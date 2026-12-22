@@ -231,13 +231,23 @@
       if (!groups.has(status.pipeline_id)) groups.set(status.pipeline_id, []);
       groups.get(status.pipeline_id).push(status);
     }
-    const mapping = {};
+    const specFields = (catalog.fields || []).map((field) => ({
+      ...field,
+      name: field.code ? field.name + " · " + field.code : field.name,
+    }));
+    const defaultFields = specFields.filter(
+      (field) => field.code === "BELLENNE_DESIGNER_DATA",
+    );
+    const defaultField =
+      defaultFields.length === 1 && defaultFields[0].type === "textarea"
+        ? defaultFields[0].id
+        : undefined;
     view.innerHTML = `<article><div class="row"><h2>Воронки amoCRM</h2>${
       canSync
         ? '<button id="sync">Синхронизировать</button>'
         : '<span>Для синхронизации подключите amoCRM.</span><button id="open-connections">Открыть настройки</button>'
     }</div>
- <p>Синхронизация · ${stamp(catalog.synced_at)}</p><label>Карта полей для виджета<input id="mapping" readonly></label></article>`;
+ <p>Синхронизация · ${stamp(catalog.synced_at)}</p></article>`;
     const keys = {
       input_status: "Вход",
       success: "Успех",
@@ -249,8 +259,7 @@
       const route =
         routes.find(
           (r) => r.pipeline_id === id && String(r.account_id) === account,
-        ) || {};
-      if (route.enabled) mapping[id] = route.spec_field;
+        ) || { spec_field: defaultField };
       const select = (
         key,
         text,
@@ -265,11 +274,10 @@
  <div class="grid">${Object.entries(keys)
    .map(([k, t]) => select(k, t, statuses))
    .join("")}
- ${select("spec_field", "Служебное поле ТЗ", catalog.fields)}${select("order_field", "Номер заказа", catalog.fields)}</div>
+ ${select("spec_field", "Служебное поле ТЗ", specFields)}${select("order_field", "Номер заказа", catalog.fields)}</div>
  <button class="primary">Сохранить маршрут</button></form></article>`,
       );
     }
-    $("#mapping").value = JSON.stringify(mapping);
   }
 
   const secretLabels = {

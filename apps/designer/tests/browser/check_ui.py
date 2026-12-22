@@ -23,6 +23,13 @@ def check_widget(browser, jquery):
     page.on("pageerror", lambda e: errors.append(str(e)))
     lead = {"id": 123, "pipeline_id": 7, "status_id": 10}
     patches = []
+    fields = [{"id": 61, "code": "OTHER_TZ", "type": "textarea"}]
+    creates = []
+    creation_status = 200
+    fields_url = ORIGIN + "/api/v4/leads/custom_fields"
+    manifest = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))
+    assert set(manifest["settings"]) == {"storage_field_code"}
+    assert manifest["settings"]["storage_field_code"]["required"] is False
 
     def intercept(route):
         req = route.request
@@ -30,6 +37,25 @@ def check_widget(browser, jquery):
             route.fulfill(content_type="text/html", body="<main></main>")
         elif req.url.endswith("style.css?v=1.0.0"):
             route.fulfill(path=ROOT / "style.css")
+        elif req.url == fields_url + "?limit=250&page=1":
+            route.fulfill(
+                json={
+                    "_embedded": {
+                        "custom_fields": [{"id": 55, "code": "BELLENNE_PROOF_DATA", "type": "textarea"}]
+                    },
+                    "_links": {"next": {"href": fields_url + "?limit=250&page=2"}},
+                }
+            )
+        elif req.url == fields_url + "?limit=250&page=2":
+            route.fulfill(json={"_embedded": {"custom_fields": fields}})
+        elif req.url == fields_url and req.method == "POST":
+            (item,) = req.post_data_json
+            creates.append(item)
+            if creation_status == 403:
+                route.fulfill(status=403, json={})
+                return
+            fields.append(item | {"id": 59 + len(creates)})
+            route.fulfill(status=creation_status, json={"_embedded": {"custom_fields": [fields[-1]]}})
         elif req.url == ORIGIN + "/api/v4/leads/123":
             if req.method == "PATCH":
                 payload = req.post_data_json
@@ -49,14 +75,23 @@ def check_widget(browser, jquery):
         const Constructor=factory(window.jQuery);
         window.widget=new Constructor();
         widget.system=()=>({area:'lcard'});
-        widget.get_settings=()=>({field_map:'{"7":60}',widget_code:'sample'});
+        window.settings={widget_code:'sample'};
+        widget.get_settings=()=>window.settings;
         widget.render_template=({body})=>document.querySelector('main').innerHTML=body;
       };
       window.openCard=()=>{widget.callbacks.render();widget.callbacks.init()};
     }""")
     page.add_script_tag(path=ROOT / "script.js")
-    page.evaluate("openCard()")
+    page.evaluate("widget.callbacks.onSave();widget.callbacks.onSave();openCard()")
     page.click("[data-save]")
+    assert creates == [
+        {
+            "name": "BellenneDesigner: ТЗ на макеты",
+            "code": "BELLENNE_DESIGNER_DATA",
+            "type": "textarea",
+            "is_api_only": True,
+        }
+    ]
     page.get_by_text("Укажите артикул", exact=False).wait_for()
     assert not patches
     page.fill("[name=query]", "Пример")
@@ -74,6 +109,7 @@ def check_widget(browser, jquery):
         return json.loads(patches[-1]["custom_fields_values"][0]["values"][0]["value"])
 
     first = save()
+    assert patches[0]["custom_fields_values"][0]["field_id"] == 60
     assert first["layouts"][1]["crop_position"] is None
     assert first["layouts"][0]["panel_width"] == 100
     page.evaluate("widget.callbacks.destroy();openCard()")
@@ -91,6 +127,43 @@ def check_widget(browser, jquery):
     page.evaluate("widget.callbacks.destroy();openCard()")
     page.wait_for_selector("[name=query]")
     assert not page.input_value("[name=query]")
+
+    def reopen(settings):
+        page.evaluate(
+            """cfg => {
+            widget.callbacks.destroy();
+            window.settings = cfg;
+            openCard();
+        }""",
+            settings,
+        )
+
+    reopen({"storage_field_code": " other_tz "})
+    page.fill("[name=query]", "Второе поле")
+    page.fill("[name=width]", "100")
+    page.fill("[name=height]", "80")
+    save()
+    assert patches[-1]["custom_fields_values"][0]["field_id"] == 61
+    reopen({"field_map": '{"7":61}'})
+    assert page.input_value("[name=query]") == "Второе поле"
+    reopen({"storage_field_code": "   "})
+    assert not page.input_value("[name=query]")
+    assert len(creates) == 1
+    fields.append({"id": 80, "code": "WRONG_TYPE", "type": "text"})
+    reopen({"storage_field_code": "WRONG_TYPE"})
+    page.get_by_text("многострочное", exact=False).wait_for()
+    reopen({"storage_field_code": "BELLENNE_PROOF_DATA"})
+    page.get_by_text("поле цветопроб", exact=False).wait_for()
+    reopen({"storage_field_code": "bad code"})
+    page.get_by_text("Проверьте код", exact=False).wait_for()
+    assert len(creates) == 1
+    creation_status = 403
+    reopen({"storage_field_code": "NEW_TZ"})
+    page.get_by_text("под администратором", exact=False).wait_for()
+    creation_status = 502  # The field was created but the response failed.
+    reopen({"storage_field_code": "NEW_TZ"})
+    page.wait_for_selector("[name=query]")
+    assert len(creates) == 3 and len(patches) == 3
     assert not errors, errors
     page.close()
 
@@ -194,19 +267,22 @@ def check_admin(browser, client):
     page.get_by_text("Возобновить", exact=True).wait_for()
     page.click("[data-tab=pipelines]")
     page.wait_for_selector("[data-route]")
+    assert page.input_value("[name=spec_field]") == "60"
+    assert not page.locator("#mapping").count()
     for key, value in {
         "input_status": 1,
         "success": 2,
         "designer": 3,
         "manager": 4,
         "error": 5,
-        "spec_field": 60,
+        "spec_field": 61,
         "order_field": 70,
     }.items():
         page.select_option(f"select[name={key}]", str(value))
     page.check("[name=enabled]")
     page.click("[data-route] button")
-    page.wait_for_function("document.querySelector('#mapping').value.includes('60')")
+    page.locator("#feedback").get_by_text("Сохранено", exact=True).wait_for()
+    assert page.input_value("[name=spec_field]") == "61"
     page.click("[data-tab=trial]")
     page.fill("textarea", '[{"query":"Синтетика","width":30,"height":30}]')
     page.click("#trial button")
@@ -233,7 +309,11 @@ if __name__ == "__main__":
             app = create_app(root, poll=False)
             with TestClient(app) as client:
                 catalog = {
-                    "fields": [{"id": 60, "name": "ТЗ"}, {"id": 70, "name": "Заказ"}],
+                    "fields": [
+                        {"id": 60, "name": "ТЗ", "type": "textarea", "code": "BELLENNE_DESIGNER_DATA"},
+                        {"id": 61, "name": "Прежнее ТЗ", "type": "textarea"},
+                        {"id": 70, "name": "Заказ"},
+                    ],
                     "statuses": [
                         {"id": i, "pipeline_id": 7, "pipeline_name": "Тест", "name": str(i), "sort": i}
                         for i in range(1, 6)

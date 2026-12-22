@@ -733,7 +733,12 @@ class AmoClient:
         field_items = load_pages("/api/v4/leads/custom_fields", "custom_fields")
         pipeline_items = load_pages("/api/v4/leads/pipelines", "pipelines")
         fields = [
-            {"id": item.get("id"), "name": item.get("name", ""), "type": item.get("type", "")}
+            {
+                "id": item.get("id"),
+                "name": item.get("name", ""),
+                "type": item.get("type", ""),
+                **({"code": item.get("code")} if presentation else {}),
+            }
             for item in field_items
             if isinstance(item, dict) and isinstance(item.get("id"), int)
         ]
