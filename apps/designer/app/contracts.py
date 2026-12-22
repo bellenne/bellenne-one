@@ -88,14 +88,20 @@ class Route(Contract):
     manager: PositiveInt
     error: PositiveInt
     spec_field: PositiveInt
-    order_field: PositiveInt
+
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_legacy_order_field(cls, data):
+        # Older clients may still send the former selector when saving a route.
+        if isinstance(data, dict) and "order_field" in data:
+            data = data.copy()
+            del data["order_field"]
+        return data
 
     @model_validator(mode="after")
     def distinct(self):
         if len({self.input_status, self.success, self.designer, self.manager, self.error}) != 5:
             raise ValueError("Five distinct statuses required")
-        if self.spec_field == self.order_field:
-            raise ValueError("Distinct fields required")
         return self
 
 

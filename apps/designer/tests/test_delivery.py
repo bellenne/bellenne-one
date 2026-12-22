@@ -123,6 +123,7 @@ class Delivery(DesignerFixture):
 
     def test_success_restart_and_lost_acks(self):
         job = self.prepare("success")
+        self.crm.return_value["custom_fields_values"].append(field(70, "unrelated"))
         self.lose = {"note", "clear", "status"}
         for _ in range(4):
             self.drain()
@@ -131,7 +132,7 @@ class Delivery(DesignerFixture):
             self.addCleanup(self.db.engine.dispose)
         self.assertEqual(self.actions, ["upload_zip", "publish_zip", "note", "clear", "status"])
         self.assertEqual(list(self.notes), ["https://disk.invalid/client"])
-        self.assertEqual(self.disk.call_args.args[2], "disk:/amoCRM/Сделки/Order-A/Order-A_3.zip")
+        self.assertEqual(self.disk.call_args.args[2], "disk:/amoCRM/Сделки/3/3_3.zip")
         self.assertEqual(self.crm.return_value["status_id"], 20)
         self.assertEqual(self.detail(job)["state"], "finished")
         self.assertEqual(len(self.detail(job)["delivery"]), 5)
@@ -160,7 +161,7 @@ class Delivery(DesignerFixture):
         self.now += 31
         self.send()
         self.assertEqual(self.notify.call_args.args[1], "work")
-        self.assertIn("1/2", self.notify.call_args.args[2])
+        self.assertIn("Заказ 3 · готово 1/2", self.notify.call_args.args[2])
         self.assertIn("https://sample.amocrm.ru/leads/detail/3", self.notify.call_args.args[2])
         self.assertFalse(self.send())
         self.assertNotIn("hooks/private", str(self.detail(job)))

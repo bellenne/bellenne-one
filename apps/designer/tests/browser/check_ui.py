@@ -269,6 +269,7 @@ def check_admin(browser, client):
     page.wait_for_selector("[data-route]")
     assert page.input_value("[name=spec_field]") == "60"
     assert not page.locator("#mapping").count()
+    assert not page.locator("[data-route] [name=order_field]").count()
     for key, value in {
         "input_status": 1,
         "success": 2,
@@ -276,7 +277,6 @@ def check_admin(browser, client):
         "manager": 4,
         "error": 5,
         "spec_field": 61,
-        "order_field": 70,
     }.items():
         page.select_option(f"select[name={key}]", str(value))
     page.check("[name=enabled]")
@@ -312,7 +312,6 @@ if __name__ == "__main__":
                     "fields": [
                         {"id": 60, "name": "ТЗ", "type": "textarea", "code": "BELLENNE_DESIGNER_DATA"},
                         {"id": 61, "name": "Прежнее ТЗ", "type": "textarea"},
-                        {"id": 70, "name": "Заказ"},
                     ],
                     "statuses": [
                         {"id": i, "pipeline_id": 7, "pipeline_name": "Тест", "name": str(i), "sort": i}

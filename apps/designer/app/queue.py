@@ -118,6 +118,10 @@ def claim(db, worker, now, *, search_only=False):
         """SELECT * FROM designer_jobs j WHERE mode=? AND state='queued'
         AND coalesce(json_extract(route,'$.search_only'),0)=? AND NOT EXISTS
         (SELECT 1 FROM designer_order_locks l WHERE l.mode=j.mode AND l.order_number=j.order_key)
+        AND NOT EXISTS (
+            SELECT 1 FROM designer_jobs active JOIN designer_order_locks l ON l.job_id=active.id
+            WHERE active.account_id=j.account_id AND active.lead_id=j.lead_id AND active.mode=j.mode
+        )
         ORDER BY priority DESC,id LIMIT 1""",
         (worker["mode"], search_only),
     ).fetchone()

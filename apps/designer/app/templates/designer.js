@@ -114,7 +114,7 @@
     ];
     view.innerHTML = `<div class="grid">${counts.map(([k, title]) => `<button class="stat" data-state="${k}">${title}<strong>${m.counts[k] || 0}</strong></button>`).join("")}</div>
  <article><form class="row" id="filter">
- <input name="q" placeholder="Номер заказа или ID" aria-label="Поиск" value="${escape(filter.q)}">
+ <input name="q" placeholder="ID сделки или задания" aria-label="Поиск" value="${escape(filter.q)}">
  <select name="state" aria-label="Состояние"><option value="">Все состояния</option>${states.map((s) => option(s, labels[s], filter.state)).join("")}</select>
  <select name="mode" aria-label="Режим"><option value="">Оба режима</option>${["production", "test"].map((s) => option(s, labels[s], filter.mode)).join("")}</select>
  <button>Применить</button></form>
@@ -274,7 +274,7 @@
  <div class="grid">${Object.entries(keys)
    .map(([k, t]) => select(k, t, statuses))
    .join("")}
- ${select("spec_field", "Служебное поле ТЗ", specFields)}${select("order_field", "Номер заказа", catalog.fields)}</div>
+ ${select("spec_field", "Служебное поле ТЗ", specFields)}</div>
  <button class="primary">Сохранить маршрут</button></form></article>`,
       );
     }

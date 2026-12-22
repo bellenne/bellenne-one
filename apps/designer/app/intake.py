@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from apps.proof.app.amocrm import custom_field_value
 
 from .connections import amo_client
-from .contracts import Spec, component
+from .contracts import Spec
 from .db import digest, encode
 
 
@@ -122,7 +122,7 @@ def catalog_matches(db, account, pipeline, route):
     catalog = json.loads(row[0])
     fields = {field["id"] for field in catalog["fields"]}
     statuses = {s["id"] for s in catalog["statuses"] if s["pipeline_id"] == pipeline}
-    return {route["order_field"], route["spec_field"]} <= fields and all(
+    return route["spec_field"] in fields and all(
         route[key] in statuses for key in ("input_status", "success", "designer", "manager", "error")
     )
 
@@ -151,8 +151,6 @@ def route_lead(db, account, lead_id, lead):
         ).fetchone()
     ):
         return None
-    order_field = custom_field_value(lead, route["order_field"])
-    order = str(order_field).strip() if order_field is not None else ""
     spec, outcome, error = None, None, None
     if not catalog_matches(db, account, lead["pipeline_id"], route):
         outcome, error = "error", "invalid_route"
@@ -165,11 +163,7 @@ def route_lead(db, account, lead_id, lead):
             spec = Spec.model_validate_json(raw)
         except ValidationError:
             outcome, error = "error", "invalid_spec"
-        try:
-            component(order)
-        except ValueError:
-            outcome, error = "error", "invalid_order"
-    return create_job(db, "production", order, spec, raw, route, account, lead_id, outcome, error)
+    return create_job(db, "production", str(lead_id), spec, raw, route, account, lead_id, outcome, error)
 
 
 def read_lead(account, lead, database):

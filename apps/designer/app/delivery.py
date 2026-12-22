@@ -102,10 +102,6 @@ def current(lead, job, route, operation, target, attempt, previously_cleared=Fal
                 raise Superseded from exc
         else:
             raise Superseded
-    if job["request_id"] and job["outcome"] != "error":
-        order = custom_field_value(lead, route["order_field"])
-        if str(order).strip() != job["order_number"]:
-            raise Superseded
     if operation == "move_status" and attempt > 1 and lead["status_id"] == target:
         return True
     if lead["status_id"] != route["input_status"]:

@@ -30,7 +30,6 @@ ROUTE = {
     "manager": 40,
     "error": 50,
     "spec_field": 60,
-    "order_field": 70,
 }
 CONFIG = {
     "production": {"source_root": r"\\sample\source", "output_root": r"\\sample\out"},
@@ -110,14 +109,14 @@ class DesignerFixture(unittest.TestCase):
         token = self.admin("POST", "/admin/workers", {"id": name, "mode": mode})["token"]
         return {"Authorization": "Bearer " + token}
 
-    def ingest(self, raw, order="Order-A", lead=3, status=10, pipeline=2, event=None):
+    def ingest(self, raw, lead=3, status=10, pipeline=2, event=None):
         if isinstance(raw, dict):
             raw = json.dumps(raw)
         self.crm.return_value = {
             "id": lead,
             "pipeline_id": pipeline,
             "status_id": status,
-            "custom_fields_values": [field(60, raw), field(70, order)],
+            "custom_fields_values": [field(60, raw)],
         }
         data = {"account[id]": "1", "leads[status][0][id]": str(lead)}
         if event:
@@ -194,7 +193,7 @@ class Designer(DesignerFixture):
                 db.execute("SELECT state FROM designer_jobs WHERE id=?", (j["job_id"],)).fetchone()[0],
                 "processing",
             )
-            self.assertEqual(db.execute("SELECT count(*) FROM designer_schema_versions").fetchone()[0], 6)
+            self.assertEqual(db.execute("SELECT count(*) FROM designer_schema_versions").fetchone()[0], 7)
             db.execute("UPDATE designer_schema_versions SET checksum='broken' WHERE version LIKE '002%'")
         with self.assertRaisesRegex(RuntimeError, "checksum"):
             restored.migrate()
@@ -231,6 +230,7 @@ class Designer(DesignerFixture):
         self.admin("PUT", "/admin/routes/1/5", other)
         j = self.detail(self.ingest("", pipeline=5))
         self.assertEqual(j["outcome"], "empty")
+        self.assertEqual(j["order_number"], "3")
         self.assertEqual(json.loads(j["delivery"][0]["payload"])["status_id"], 44)
         for bad in ("broken", dict(spec(), layouts=[]), dict(spec(), version=999)):
             j = self.detail(self.ingest(bad))
@@ -245,9 +245,46 @@ class Designer(DesignerFixture):
         self.assertEqual(j["outcome"], "error")
         self.assertEqual(self.detail(first)["state"], "queued")
 
+    def test_lead_id_is_order_without_custom_order_field(self):
+        route = self.admin("PUT", "/admin/routes/1/2", dict(ROUTE, enabled=True, order_field=70))
+        self.assertNotIn("order_field", route)
+        catalog = ([{"id": 60}], [{"pipeline_id": 2, "id": v} for v in (10, 20, 30, 40, 50)])
+        with patch("apps.designer.app.connections.amo_client") as factory:
+            factory.return_value.__enter__.return_value.load_catalog.return_value = catalog
+            self.admin("POST", "/admin/catalog/1/sync")
+        self.admin("PUT", "/admin/routes/1/2", dict(ROUTE, enabled=True))
+        first = self.ingest(spec(), lead=12345678)
+        second = self.ingest(spec(), lead=87654321)
+        for job, number in ((first, "12345678"), (second, "87654321")):
+            detail = self.detail(job)
+            self.assertEqual(detail["order_number"], number)
+            self.assertEqual(detail["lead_id"], int(number))
+            self.assertNotIn("order_field", json.loads(detail["route"]))
+            claimed = self.claim(self.worker(name=f"worker-{number}"))
+            self.assertEqual((claimed["job_id"], claimed["order_number"]), (job, number))
+
+    def test_upgrade_preserves_started_order_and_blocks_parallel_revision(self):
+        started = self.ingest(spec())
+        queued = self.ingest(spec())
+        worker = self.worker()
+        self.assertEqual(self.claim(worker)["job_id"], started)
+        with self.db.transaction() as db:
+            db.execute("DELETE FROM designer_schema_versions WHERE version='007_lead_order'")
+            db.execute("UPDATE designer_pipeline_routes SET route=json_set(route,'$.order_field',70)")
+            db.execute("""UPDATE designer_jobs SET order_number='Legacy',order_key='legacy',
+                          route=json_set(route,'$.order_field',70)""")
+            db.execute("UPDATE designer_order_locks SET order_number='legacy'")
+        self.db.migrate()
+        self.db.migrate()
+        self.assertNotIn("order_field", self.admin("GET", "/admin/routes")[0])
+        self.assertEqual(self.claim(worker)["order_number"], "Legacy")
+        self.assertEqual(self.detail(queued)["order_number"], "3")
+        other = self.worker(name="second")
+        self.assertEqual(self.client.post(API + "/jobs/claim", headers=other).status_code, 204)
+
     def test_claim_concurrency_order_and_priority(self):
         first = self.ingest(spec())
-        self.ingest(spec(), order="order-a", lead=4)
+        self.ingest(spec())
         self.admin("POST", f"/admin/jobs/{first}/priority", {"priority": 2})
         workers = [self.worker(name=f"w{i}") for i in range(2)]
 
@@ -294,7 +331,7 @@ class Designer(DesignerFixture):
 
     def test_publication_recovery_holds_order(self):
         self.ingest(spec())
-        self.ingest(spec(), lead=4)
+        self.ingest(spec())
         w = self.worker()
         j = self.claim(w)
         plan = self.post(w, j, "publication", {"items": [{"position": 1}]})
@@ -390,6 +427,7 @@ class Designer(DesignerFixture):
         self.admin("PUT", "/admin/pause", {"paused": False})
         self.assertEqual(self.client.post(API + "/jobs/claim", headers=prod).status_code, 204)
         j = self.claim(w)
+        self.assertEqual(j["order_number"], "Order-A")
         self.assertEqual(j["config"]["output_root"], CONFIG["test"]["output_root"])
         self.assertNotIn(CONFIG["production"]["output_root"], str(j))
         pub = self.post(w, j, "publication", {"items": [{"position": 1}]})
