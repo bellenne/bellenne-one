@@ -83,6 +83,7 @@ class Spec(Contract):
 class Route(Contract):
     enabled: bool = False
     input_status: PositiveInt
+    in_progress: PositiveInt | None = None
     success: PositiveInt
     designer: PositiveInt
     manager: PositiveInt
@@ -100,8 +101,11 @@ class Route(Contract):
 
     @model_validator(mode="after")
     def distinct(self):
-        if len({self.input_status, self.success, self.designer, self.manager, self.error}) != 5:
-            raise ValueError("Five distinct statuses required")
+        statuses = [self.input_status, self.success, self.designer, self.manager, self.error]
+        if self.in_progress:
+            statuses.append(self.in_progress)
+        if len(set(statuses)) != len(statuses):
+            raise ValueError("Для каждого этапа воронки нужен отдельный статус")
         return self
 
 

@@ -4,7 +4,7 @@ from uuid import uuid4
 
 import httpx
 
-from . import VERSION
+from . import VERSION, publication
 from .index import Interrupted, refresh, unc, window
 from .processing import RenderJob
 from .search import confirm, search
@@ -262,7 +262,7 @@ class Worker:
             "mode": "test",
             "job_id": "GUI-" + key,
             "order_number": "GUI-" + key,
-            "config": self.config,
+            "config": self.config | {"output_month": publication.month_folder(self.clock())},
             "items": [dict(item, position=1)],
         }
         record = {"job": job, "trial": True, "workspace": key, "results": [], "stage": "render"}

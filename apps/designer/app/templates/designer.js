@@ -30,6 +30,7 @@
     done: "Доставлено",
     pending: "Ожидает",
     running: "Отправка",
+    start_status: "Перевод в работу",
     upload_zip: "Загрузка ZIP",
     publish_zip: "Публикация",
     note_link: "Примечание со ссылкой",
@@ -139,7 +140,8 @@
     const pub = j.publication[0];
     detail.innerHTML = `<p id="dialog-feedback" role="status" hidden></p>
  <div class="row"><h2>${escape(j.order_number)} · №${j.id}</h2>${label(j.mode)} · ${label(j.state)} · ${label(j.outcome)}</div>
- <p>Воркер ${escape(j.worker_id) || "—"} · этап ${escape(j.stage) || "—"} · папка ${pub?.folder || "—"}</p>
+ <p>${escape(j.report).replaceAll("\n", "<br>")}</p>
+ ${j.stage ? `<p>Этап ${escape(j.stage)}</p>` : ""}
  <div class="row">${j.state === "queued" ? field("priority", "Приоритет", j.priority, "number") + action("priority", "Сохранить") + action("cancel", "Отменить") : ""}
  ${j.state === "retry_wait" ? action("retry", "Повторить обработку") : ""}
  ${j.delivery.some((o) => o.state === "unknown") ? action("retry-delivery", "Повторить доставку") : ""}
@@ -250,6 +252,7 @@
  <p>Синхронизация · ${stamp(catalog.synced_at)}</p></article>`;
     const keys = {
       input_status: "Вход",
+      in_progress: "В работе",
       success: "Успех",
       designer: "Дизайнер",
       manager: "Менеджер",
@@ -264,7 +267,7 @@
         key,
         text,
         list,
-      ) => `<label>${text}<select required name="${key}"><option value="">Выберите…</option>
+      ) => `<label>${text}<select ${key === "in_progress" ? "" : "required"} name="${key}"><option value="">${key === "in_progress" ? "Без перевода" : "Выберите…"}</option>
  ${list.map((s) => option(s.id, s.name, route[key])).join("")}</select></label>`;
       view.insertAdjacentHTML(
         "beforeend",
@@ -283,7 +286,7 @@
   const secretLabels = {
     amo: "Токен amoCRM",
     webhook_secret: "Секрет входящего вебхука amoCRM",
-    disk: "Токен Яндекс Диска",
+    disk: "Готовый OAuth-токен Яндекс Диска",
     work: "Вебхук Mattermost · дизайнер",
     technical: "Вебхук Mattermost · инциденты",
   };
@@ -332,6 +335,7 @@
       <p>${escape(webhookBase)}…</p>
       <p>Скопируйте адрес до сохранения и укажите его в amoCRM. После сохранения секрет нельзя посмотреть.</p>
       <div class="grid">${["disk", "work", "technical"].map(secretField).join("")}</div>
+      <button type="button" id="check-disk">Проверить Яндекс Диск</button>
       <div class="row"><button type="submit">Сохранить подключения</button><span role="status" hidden></span></div>`;
   }
 
@@ -348,6 +352,15 @@
       max_height_increase_percent: ["Рост высоты, %", 30],
     };
     view.innerHTML = `<article><form id="connections" method="post" autocomplete="off">${connectionFields()}</form></article>
+ <article><form id="disk-oauth" method="post" autocomplete="off">
+ <h2>Яндекс Диск</h2>
+ <p>Разрешите приложению чтение и запись на Диске. Укажите Redirect URI <code>${escape(location.origin)}/designer/oauth/yandex</code></p>
+ <div class="grid">
+ ${field("client_id", "Client ID", "", "text", "required")}
+ ${field("client_secret", "Client Secret", "", "password", 'required autocomplete="new-password"')}
+ </div>
+ <div class="row"><button type="submit">Подключить через Яндекс</button><span role="status" hidden></span></div>
+ </form></article>
  <article><form id="limits"><h2>Лимиты файлов</h2>
  <div class="grid">
  ${field("artifact_limit", "Загрузка одного файла, байт", connections.artifact_limit, "number", 'min="1" max="134217727" step="1" required')}
@@ -395,7 +408,8 @@
         .map(
           (
             i,
-          ) => `<p>${stamp(i.opened_at)} · ${escape(i.subject)} · ${escape(i.code)}
+          ) => `<p>${stamp(i.opened_at)} · ${escape(i.subject)} · ${escape(i.title)}
+ ${i.report ? "<br>" + escape(i.report).replaceAll("\n", "<br>") : ""}
  ${i.job_id ? `<button data-job="${i.job_id}">Открыть задание</button>` : ""}</p>`,
         )
         .join("") || "<p>Открытых инцидентов нет</p>"
@@ -591,6 +605,7 @@
       changes.recovery_key = values.recovery_key.trim();
     if (!Object.keys(changes).length)
       return feedback("Нет изменений", false, form);
+    if (changes.disk) await request("disk/check", "POST", { token: changes.disk });
     const saved = await request("connections", "PUT", changes);
     if (!form.isConnected) return;
     connections = saved;
@@ -622,6 +637,15 @@
         spec,
       });
       await showJob(result.job_id);
+      return;
+    }
+    if (form.id === "disk-oauth") {
+      const result = await request("disk/authorize", "POST", {
+        client_id: values.client_id.trim(),
+        client_secret: values.client_secret.trim(),
+      });
+      form.reset();
+      location.assign(result.url);
       return;
     }
     if (form.id === "connections") return saveConnections(form, values);
@@ -664,7 +688,7 @@
     if (form.dataset.route) {
       const route = { enabled: active("enabled") };
       for (const [k, v] of Object.entries(values))
-        if (k !== "enabled") route[k] = Number(v);
+        if (k !== "enabled" && v) route[k] = Number(v);
       await request(
         "routes/" + connections.account + "/" + form.dataset.route,
         "PUT",
@@ -688,7 +712,14 @@
   }
   root.addEventListener("click", (e) => {
     const button = e.target.closest("button");
-    if (button?.form?.id === "connections" && button.type === "button") {
+    if (button?.id === "check-disk") {
+      run(button, async () => {
+        const form = button.form;
+        const token = form.elements.disk.value.trim();
+        await request("disk/check", "POST", token ? { token } : {});
+        feedback(token ? "Токен работает. Сохраните подключения." : "Яндекс Диск доступен.", false, form);
+      });
+    } else if (button?.form?.id === "connections" && button.type === "button") {
       run(button, () => webhookAction(button));
     } else if (button && !button.form) run(button, () => action(button));
   });
@@ -706,5 +737,18 @@
     e.preventDefault();
     run(e.submitter, () => submit(e.target));
   });
-  run(null, load);
+  run(null, async () => {
+    await load();
+    const outcome = new URLSearchParams(location.search).get("disk");
+    if (tab !== "settings" || !outcome) return;
+    history.replaceState(null, "", location.pathname + "#settings");
+    const messages = {
+      connected: "Яндекс Диск подключён. Токен проверен и сохранён.",
+      cancelled: "Вход отменён или срок подтверждения истёк. Повторите подключение.",
+      failed: "Проверьте Client ID, Client Secret и права приложения на Яндекс Диск.",
+      changed: "Подключение изменилось во время входа. Проверьте текущий аккаунт.",
+    };
+    feedback(messages[outcome] || "Повторите подключение.", outcome !== "connected", $("#disk-oauth"));
+    $("#disk-oauth").scrollIntoView({ block: "center" });
+  });
 })();

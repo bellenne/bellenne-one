@@ -24,11 +24,11 @@ from fastapi import (
 )
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import Field, PositiveInt
 
-from . import artifacts, connections, delivery, notices, queue
+from . import artifacts, connections, delivery, disk_oauth, notices, queue
 from .contracts import (
     Code,
     Complete,
@@ -142,7 +142,7 @@ def create_app(root=None, *, fetch=None, clock=time.time, poll=True):
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError):
-        if request.url.path == "/admin/connections":
+        if request.url.path == "/admin/connections" or request.url.path.startswith("/admin/disk/"):
             # FastAPI normally echoes the rejected input, including credentials.
             detail = "Проверьте значения полей подключения"
             for error in exc.errors():
@@ -239,7 +239,7 @@ def create_app(root=None, *, fetch=None, clock=time.time, poll=True):
                 "diagnostics": "designer_diagnostics",
                 "messages": "designer_messages",
             }
-            return dict(job) | {
+            return dict(job, report=notices.report(db, job_id)) | {
                 key: [
                     dict(r)
                     for r in db.execute(f"SELECT * FROM {table} WHERE job_id=? ORDER BY rowid", (job_id,))
@@ -251,13 +251,17 @@ def create_app(root=None, *, fetch=None, clock=time.time, poll=True):
     def download(artifact_id: int):
         with database.transaction(write=False) as db:
             row = db.execute(
-                "SELECT sha256,role FROM designer_artifacts WHERE id=?", (artifact_id,)
+                """SELECT a.sha256,a.role,j.order_number,p.folder FROM designer_artifacts a
+                JOIN designer_jobs j ON j.id=a.job_id
+                LEFT JOIN designer_publications p ON p.id=a.publication_id WHERE a.id=?""",
+                (artifact_id,),
             ).fetchone()
             if not row:
                 raise HTTPException(404)
         path = database.root / "artifacts" / row[0]
         if row["role"] == "preview_zip":
-            return FileResponse(path, media_type="application/zip", filename="preview.zip")
+            filename = f"{row['order_number']} {row['folder']}.zip" if row["folder"] else "preview.zip"
+            return FileResponse(path, media_type="application/zip", filename=filename)
         with path.open("rb") as stream:
             media = "image/png" if stream.read(8) == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
         return FileResponse(
@@ -279,6 +283,28 @@ def create_app(root=None, *, fetch=None, clock=time.time, poll=True):
         connections.save_credentials(database, data)
         return integration_status()
 
+    @admin.post("/admin/disk/authorize")
+    def authorize_disk(request: Request, data: disk_oauth.Application):
+        return disk_oauth.start(database, request, data)
+
+    @admin.get("/oauth/yandex")
+    def authorized_disk(request: Request):
+        outcome = disk_oauth.finish(database, request)
+        return RedirectResponse(
+            f"/designer/?disk={outcome}#settings",
+            status_code=303,
+            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        )
+
+    @admin.post("/admin/disk/check")
+    def check_disk(data: disk_oauth.TokenCheck):
+        try:
+            token = data.token.get_secret_value().strip() if data.token else connections.disk_token(database)
+            connections.check_disk(token)
+        except connections.DiskAccessError as exc:
+            raise HTTPException(422, str(exc)) from None
+        return {"ok": True}
+
     @admin.get("/admin/monitor")
     def monitor():
         with database.transaction(write=False) as db:
@@ -291,7 +317,11 @@ def create_app(root=None, *, fetch=None, clock=time.time, poll=True):
                     )
                 ],
                 "incidents": [
-                    dict(r)
+                    dict(
+                        r,
+                        title=notices.LABELS.get(r["code"], r["code"]),
+                        report=notices.report(db, r["job_id"]) if r["job_id"] else "",
+                    )
                     for r in db.execute(
                         "SELECT * FROM designer_incidents WHERE resolved_at IS NULL ORDER BY id DESC LIMIT 100"
                     )
@@ -314,7 +344,8 @@ def create_app(root=None, *, fetch=None, clock=time.time, poll=True):
         with database.transaction() as db:
             if not db.execute(
                 """UPDATE designer_outbox SET retry_at=0 WHERE job_id=? AND state='unknown'
-                AND EXISTS(SELECT 1 FROM designer_jobs WHERE id=? AND state='finalizing')""",
+                AND EXISTS(SELECT 1 FROM designer_jobs WHERE id=? AND
+                    (state='finalizing' OR (state='processing' AND expires_at IS NULL)))""",
                 (job_id, job_id),
             ).rowcount:
                 queue.conflict("No failed delivery")

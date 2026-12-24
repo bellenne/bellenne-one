@@ -6,6 +6,7 @@ import time
 import unittest
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC
 from pathlib import Path
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -173,6 +174,7 @@ class Designer(DesignerFixture):
         restored = Database(backup)
         with restored.transaction() as db:
             for table in (
+                "designer_disk_authorizations",
                 "designer_connection_settings",
                 "designer_connections",
                 "designer_pauses",
@@ -193,7 +195,7 @@ class Designer(DesignerFixture):
                 db.execute("SELECT state FROM designer_jobs WHERE id=?", (j["job_id"],)).fetchone()[0],
                 "processing",
             )
-            self.assertEqual(db.execute("SELECT count(*) FROM designer_schema_versions").fetchone()[0], 7)
+            self.assertEqual(db.execute("SELECT count(*) FROM designer_schema_versions").fetchone()[0], 8)
             db.execute("UPDATE designer_schema_versions SET checksum='broken' WHERE version LIKE '002%'")
         with self.assertRaisesRegex(RuntimeError, "checksum"):
             restored.migrate()
@@ -454,6 +456,33 @@ class Designer(DesignerFixture):
         db.migrate()
         self.assertTrue(consume_one(db, self.crm, lambda: self.now))
         self.assertEqual(len(self.admin("GET", "/admin/jobs")), 1)
+
+    def test_in_progress_status_is_optional_distinct_and_in_catalog(self):
+        url = "/admin/routes/1/2"
+        for duplicate in (10, 20, 30, 40, 50):
+            response = self.client.put(url, headers=ADMIN, json=dict(ROUTE, enabled=True, in_progress=duplicate))
+            self.assertEqual(response.status_code, 422)
+        catalog = ([{"id": 60}], [{"pipeline_id": 2, "id": v} for v in (10, 20, 30, 40, 50)])
+        with patch("apps.designer.app.connections.amo_client") as factory:
+            factory.return_value.__enter__.return_value.load_catalog.return_value = catalog
+            self.admin("POST", "/admin/catalog/1/sync")
+        response = self.client.put(url, headers=ADMIN, json=dict(ROUTE, enabled=True, in_progress=15))
+        self.assertEqual(response.status_code, 422)
+        self.admin("PUT", url, dict(ROUTE, enabled=True))
+
+    def test_month_fixed_on_first_claim_even_after_expiry(self):
+        from datetime import datetime
+
+        self.now = int(datetime(2026, 12, 31, 20, 59, 59, tzinfo=UTC).timestamp())
+        self.ingest(spec())
+        worker = self.worker()
+        self.assertEqual(self.claim(worker)["config"]["output_month"], "Декабрь 2026")
+        self.now += 30
+        self.assertEqual(self.client.post(API + "/jobs/claim", headers=worker).status_code, 204)
+        self.now += 3
+        self.assertEqual(self.claim(worker)["config"]["output_month"], "Декабрь 2026")
+        self.ingest(spec(), lead=7)
+        self.assertEqual(self.claim(self.worker(name="second"))["config"]["output_month"], "Январь 2027")
 
     def test_shared_and_nested_roots_reach_both_workers(self):
         roots = {"source_root": r"\\nas\Исходники\Фотообои", "output_root": r"\\nas\Дизайн\Макеты (опт)"}

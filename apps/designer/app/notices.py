@@ -1,5 +1,7 @@
 import json
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -12,6 +14,7 @@ LABELS = {
     "recovery": "Требуется сверка публикации",
     "retry_wait": "Технический повтор обработки",
     "intake": "Ошибка приёма amoCRM",
+    "start_status": "Ошибка перевода сделки в работу",
     "upload_zip": "Ошибка загрузки на Диск",
     "publish_zip": "Ошибка публикации на Диске",
     "note_link": "Ошибка записи ссылки",
@@ -22,6 +25,106 @@ LABELS = {
     "storage": "Недостаточно места",
     "index": "Ошибка индексации",
 }
+
+
+COMPLETED = {
+    "start_status": "Сделка взята в работу",
+    "upload_zip": "ZIP загружен на Диск",
+    "publish_zip": "Получена публичная ссылка",
+    "note_link": "Ссылка добавлена в amoCRM",
+    "note_remaining": "Добавлено примечание для дизайнера",
+    "clear_field": "ТЗ очищено",
+    "move_status": "Статус сделки обновлён",
+}
+PROBLEMS = {
+    "invalid_spec": "Не удалось прочитать ТЗ. Откройте виджет и пересохраните макеты.",
+    "invalid_route": "Поле или статус удалены. Синхронизируйте воронки и проверьте маршрут.",
+    "revision_conflict": "Одинаковый ID редакции использован для разных заданий.",
+    "publication_absent": "При восстановлении не найдена папка публикации.",
+    "source_changed": "Во время работы изменился каталог исходников.",
+    "index_unavailable": "Проверьте доступ к исходникам и индекс.",
+    "no_space": "Недостаточно места для файлов.",
+    "permission_denied": "Проверьте права воркера на исходники и выходную папку.",
+    "upload_limit": "ZIP или диагностика превышают лимит загрузки.",
+    "rejected_artifact": "One отклонил результат. Проверьте формат и размер файлов.",
+    "memory": "Воркера остановила нехватка памяти.",
+    "storage_io": "Ошибка чтения или записи. Проверьте доступность папок и свободное место.",
+}
+
+
+STAGES = {
+    "render": "подготовка макетов",
+    "publication": "подготовка к сохранению",
+    "publishing": "сохранение файлов и отправка превью",
+    "complete": "подтверждение результата в One",
+    "recovery": "сверка сохранённых файлов",
+}
+
+
+def retry_time(timestamp):
+    return datetime.fromtimestamp(timestamp, ZoneInfo("Europe/Moscow")).strftime("%d.%m.%Y %H:%M:%S МСК")
+
+
+def report(db, job_id):
+    job = db.execute("SELECT * FROM designer_jobs WHERE id=?", (job_id,)).fetchone()
+    lines = [f"Заказ {job['order_number']} · задание №{job_id}"]
+    if job["worker_id"]:
+        lines.append(f"Воркер {job['worker_id']} · запуск {job['generation']}")
+    total, ready = db.execute(
+        "SELECT count(*),count(result_number) FROM designer_job_items WHERE job_id=?", (job_id,)
+    ).fetchone()
+    if total and not json.loads(job["route"]).get("search_only"):
+        lines.append(f"Подтверждено сохранение {ready} из {total} макетов.")
+    if job["state"] in ("processing", "recovery", "publishing", "retry_wait") or job["outcome"] == "error":
+        progress = db.execute(
+            "SELECT details FROM designer_job_logs WHERE job_id=? AND event='progress' ORDER BY id DESC LIMIT 1",
+            (job_id,),
+        ).fetchone()
+        position = json.loads(progress[0]).get("position") if progress else None
+        if position:
+            lines.append(f"Последняя строка ТЗ в работе · {position}.")
+    pub = db.execute("SELECT folder FROM designer_publications WHERE job_id=?", (job_id,)).fetchone()
+    if pub and pub[0]:
+        month = json.loads(job["config"]).get("output_month")
+        parts = [month, job["order_number"], str(pub[0])]
+        lines.append("Папка " + " / ".join(part for part in parts if part))
+    if db.execute(
+        "SELECT 1 FROM designer_artifacts WHERE job_id=? AND role='preview_zip'", (job_id,)
+    ).fetchone():
+        lines.append("One получил ZIP с превью.")
+    reasons = []
+    for row in db.execute("SELECT * FROM designer_outbox WHERE job_id=? ORDER BY id", (job_id,)):
+        op = row["operation"]
+        if row["state"] == "done":
+            lines.append(COMPLETED.get(op, op) + ".")
+        elif row["state"] in ("failed", "unknown"):
+            reason = json.loads(row["checkpoint"] or "{}").get("reason", "")
+            reasons.append(f"{LABELS.get(op, op)} · попытка {row['attempts']}. {reason}".strip())
+            if row["state"] == "unknown":
+                when = " в " + retry_time(row["retry_at"]) if row["retry_at"] else " при следующем опросе"
+                reasons.append("Повторная проверка" + when + ".")
+    if not reasons:
+        error = db.execute(
+            """SELECT event, details FROM designer_job_logs WHERE job_id=? AND event IN
+               ('invalid_spec','invalid_route','revision_conflict','publication_absent','system_failure')
+               ORDER BY id DESC LIMIT 1""",
+            (job_id,),
+        ).fetchone()
+        if error and (job["outcome"] == "error" or job["state"] in ("retry_wait", "recovery")):
+            details = json.loads(error["details"])
+            code = details.get("code", error["event"])
+            if details.get("stage"):
+                reasons.append("Этап · " + STAGES.get(details["stage"], "обработка задания") + ".")
+            reasons.append(PROBLEMS.get(code, "Ошибка обработки на воркере. Проверьте его журнал."))
+        elif job["state"] == "retry_wait":
+            reasons.append("Истёк срок аренды задания. Проверьте связь с воркером.")
+    if job["state"] == "recovery":
+        reasons.append("Проверьте сохранённые файлы и остановку предыдущего воркера.")
+    if job["state"] == "retry_wait" and job["retry_at"]:
+        reasons.append("Повтор обработки · " + retry_time(job["retry_at"]) + ".")
+    if job["mode"] == "production" and job["outcome"] == "error" and job["state"] == "finished":
+        reasons.append("Сделка переведена в статус ошибки.")
+    return "\n".join(lines + reasons)
 
 
 def enqueue(db, key, channel, body, job_id=None, incident_id=None):
@@ -100,6 +203,8 @@ def monitor(db, now):
         else:
             prefix = "Автодизайн"
         body = f"{prefix} · {row['subject'] or row['job_id']} · {LABELS.get(row['code'], row['code'])}"
+        if row["job_id"]:
+            body = f"{prefix} · {LABELS.get(row['code'], row['code'])}\n" + report(db, row["job_id"])
         enqueue(db, key, "technical", body, row["job_id"], row["id"])
         db.execute("UPDATE designer_incidents SET reminded_at=? WHERE id=?", (now, row["id"]))
 

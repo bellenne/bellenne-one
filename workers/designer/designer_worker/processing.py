@@ -77,7 +77,11 @@ class RenderJob:
         order = self.job["order_number"]
         if not order or order.endswith((".", " ")) or any(c in order for c in "/\\:"):
             raise ValueError("Unsafe order")
-        self.order = self.output / order
+        month = self.config.get("output_month")
+        if month and not publication.MONTH_NAME.fullmatch(month):
+            raise ValueError("Invalid output month")
+        self.history_root = self.output if month else None
+        self.order = self.output / month / order if month else self.output / order
         self.work = self.state.path.with_suffix(".work") / record["workspace"]
 
     def checkpoint(self, stage, **changes):
@@ -130,7 +134,9 @@ class RenderJob:
             return
         if not publication.exists(self.output):
             raise OSError("Output share unavailable")
-        data = publication.manifest(self.work, self.order, self.job["items"], rows)
+        if self.history_root:
+            publication.exists(self.order.parent)  # Reject a linked month before reading numbers.
+        data = publication.manifest(self.work, self.order, self.job["items"], rows, self.history_root)
         self.checkpoint("publication", data=data)
 
     def diagnostics(self, rows):
@@ -193,7 +199,7 @@ class RenderJob:
                 "POST",
                 f"jobs/{job['job_id']}/artifacts",
                 headers={"Idempotency-Key": f"{job['job_id']}-{job['generation']}-preview"},
-                files={"file": (f"{job['order_number']}_{data['folder']}.zip", stream, "application/zip")},
+                files={"file": (f"{job['order_number']} {data['folder']}.zip", stream, "application/zip")},
                 data=fields,
             )
         if response["sha256"] != digest:
@@ -220,7 +226,9 @@ class RenderJob:
         self.state.put(stage="recovery", job=self.job["job_id"])
         try:
             status = (
-                publication.evidence(self.order, data) if publication.exists(self.output) else "uncertain"
+                publication.evidence(self.order, data, self.history_root)
+                if publication.exists(self.output)
+                else "uncertain"
             )
         except OSError:
             status = "uncertain"
@@ -271,22 +279,32 @@ class RenderJob:
             data = self.record["data"]
             if not publication.exists(self.output):
                 raise OSError("Output share unavailable")
-            target = publication.publish(self.work, self.order, data, self.guard)
+            target = publication.publish(self.work, self.order, data, self.guard, self.history_root)
             if self.job["mode"] == "production" and all(not row["reason"] for row in data["items"]):
                 self.upload(target)
             self.checkpoint("complete")
         self.complete()
 
     def technical(self, exc):
+        code = "processing_error"
         if getattr(exc, "errno", None) == errno.ENOSPC:
+            code = "no_space"
             self.state.put(fault="storage")
+        elif isinstance(exc, PermissionError):
+            code = "permission_denied"
+        elif isinstance(exc, OSError):
+            code = "storage_io"
+        elif isinstance(exc, MemoryError):
+            code = "memory"
+        elif isinstance(exc, httpx.HTTPStatusError):
+            code = "upload_limit" if exc.response.status_code == 413 else "rejected_artifact"
         self.state.event("processing_error", type(exc).__name__)
         stage = self.record["stage"]
         self.checkpoint(
             "fail",
             failure={
                 "stage": stage,
-                "code": "processing_error",
+                "code": code,
                 "retryable": True,
                 "write_state": "unknown"
                 if self.record.get("data", {}).get("publication_id")

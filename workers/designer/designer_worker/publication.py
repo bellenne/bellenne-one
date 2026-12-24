@@ -6,9 +6,11 @@ import os
 import re
 import shutil
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 from zipfile import ZipFile, ZipInfo
+from zoneinfo import ZoneInfo
 
 import pywintypes
 import win32con
@@ -38,7 +40,49 @@ def exists(path):
     return True
 
 
-def next_numbers(order):
+MONTHS = (
+    "Январь",
+    "Февраль",
+    "Март",
+    "Апрель",
+    "Май",
+    "Июнь",
+    "Июль",
+    "Август",
+    "Сентябрь",
+    "Октябрь",
+    "Ноябрь",
+    "Декабрь",
+)
+MONTH_NAME = re.compile(r"(?:" + "|".join(MONTHS) + r") [0-9]{4}", re.IGNORECASE)
+
+
+def month_folder(timestamp):
+    local = datetime.fromtimestamp(timestamp, ZoneInfo("Europe/Moscow"))
+    return f"{MONTHS[local.month - 1]} {local.year}"
+
+
+def next_numbers(order, history_root=None):
+    # Previous months and pre-upgrade orders can also contain manual layouts.
+    revision, number = local_numbers(order)
+    if history_root is not None:
+        previous = [history_root / order.name]
+        for folder in history_root.iterdir():
+            if (
+                folder != order.parent
+                and MONTH_NAME.fullmatch(folder.name)
+                and exists(folder)
+                and folder.is_dir()
+            ):
+                previous.append(folder / order.name)
+        for directory in previous:
+            prior_revision, prior_number = local_numbers(directory)
+            revision = max(revision, prior_revision)
+            number = max(number, prior_number)
+    return revision, number
+
+
+def local_numbers(order):
     revision = number = 0
     if exists(order):
         for folder in order.iterdir():
@@ -85,8 +129,8 @@ def sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def manifest(work, order, items, results):
-    folder, number = next_numbers(order)
+def manifest(work, order, items, results, history_root=None):
+    folder, number = next_numbers(order, history_root)
     rows = []
     for item, result in zip(items, results, strict=True):
         pos = item["position"]
@@ -140,14 +184,16 @@ def locations(order, data):
     return order / (".designer-" + str(UUID(data["publication_id"]))), order / str(data["folder"])
 
 
-def evidence(order, data):
+def evidence(order, data, history_root=None):
+    if history_root is not None:
+        exists(order.parent)  # Reject a linked month before inspecting recovery files.
     if not exists(order):
-        return "verified_absent" if exists(order.parent) else "uncertain"
+        return "verified_absent" if exists(history_root or order.parent) else "uncertain"
     staging, target = locations(order, data)
     if exists(target):
         if not exists(staging) and inspect_folder(target, data, complete=False):
             return "verified_published"
-    elif not exists(staging) and next_numbers(order)[0] == data["folder"]:
+    elif not exists(staging) and next_numbers(order, history_root)[0] == data["folder"]:
         return "verified_absent"
     elif inspect_folder(staging, data, complete=True):
         return "verified_staging"
@@ -174,16 +220,20 @@ def durable_copy(source, target, digest):
     part.rename(target)
 
 
-def publish(work, order, data, check_lease):
+def publish(work, order, data, check_lease, history_root=None):
     staging, target = locations(order, data)
     check_lease()
+    if history_root is not None:
+        order.parent.mkdir(exist_ok=True)
+        if not exists(order.parent):
+            raise OSError("Monthly directory unavailable")
     with order_lock(order):
         if exists(target):
-            if evidence(order, data) == "verified_published":
+            if evidence(order, data, history_root) == "verified_published":
                 return target
             raise OSError("Revision already occupied")
         expected = (data["folder"], next(row["number"] for row in data["items"] if "number" in row))
-        if next_numbers(order) != expected:
+        if next_numbers(order, history_root) != expected:
             raise OSError("Manual numbering changed")
         if not exists(staging):
             staging.mkdir()
@@ -200,7 +250,7 @@ def publish(work, order, data, check_lease):
         if not inspect_folder(staging, data, complete=True):
             raise OSError("Incomplete staging")
         check_lease()
-        if next_numbers(order) != expected:
+        if next_numbers(order, history_root) != expected:
             raise OSError("Manual numbering changed")
         # On Windows rename fails if the destination appeared in the meantime.
         staging.rename(target)

@@ -127,9 +127,10 @@ def catalog_matches(db, account, pipeline, route):
     catalog = json.loads(row[0])
     fields = {field["id"] for field in catalog["fields"]}
     statuses = {s["id"] for s in catalog["statuses"] if s["pipeline_id"] == pipeline}
-    return route["spec_field"] in fields and all(
-        route[key] in statuses for key in ("input_status", "success", "designer", "manager", "error")
-    )
+    required = {route[key] for key in ("input_status", "success", "designer", "manager", "error")}
+    if route.get("in_progress"):
+        required.add(route["in_progress"])
+    return route["spec_field"] in fields and required <= statuses
 
 
 def route_lead(db, account, lead_id, lead):

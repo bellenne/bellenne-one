@@ -2,13 +2,35 @@ import hashlib
 import hmac
 import json
 import sqlite3
+from datetime import datetime
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
 from .contracts import component
 from .db import digest, encode
 from .intake import finalize, log
+
+MONTHS = (
+    "Январь",
+    "Февраль",
+    "Март",
+    "Апрель",
+    "Май",
+    "Июнь",
+    "Июль",
+    "Август",
+    "Сентябрь",
+    "Октябрь",
+    "Ноябрь",
+    "Декабрь",
+)
+
+
+def month_folder(timestamp):
+    local = datetime.fromtimestamp(timestamp, ZoneInfo("Europe/Moscow"))
+    return f"{MONTHS[local.month - 1]} {local.year}"
 
 
 def conflict(message):
@@ -33,6 +55,7 @@ def verify(db, job, lease, now):
         job["generation"] != lease.generation
         or not hmac.compare_digest(token(db, job).encode(), lease.lease_token.encode())
         or job["state"] not in ("processing", "publishing")
+        or job["expires_at"] is None
         or job["expires_at"] <= now
     ):
         conflict("Lease expired or invalid")
@@ -108,6 +131,9 @@ def claim(db, worker, now, *, search_only=False):
                 "SELECT id FROM designer_publications WHERE job_id=?", (active["id"],)
             ).fetchone()
             return {"state": "recovery", "job_id": active["id"], "publication_id": pub[0]}
+        if active["state"] == "processing" and active["expires_at"] is None:
+            # The first lease starts only after amoCRM confirms the transition.
+            return None
         return context(db, active)
     if (
         db.execute("SELECT 1 FROM designer_pauses WHERE worker_id=?", (worker["id"],)).fetchone()
@@ -128,11 +154,26 @@ def claim(db, worker, now, *, search_only=False):
     if not job:
         return None
     db.execute("INSERT INTO designer_order_locks VALUES(?,?,?)", (job["mode"], job["order_key"], job["id"]))
+    route = json.loads(job["route"])
+    config = json.loads(job["config"])
+    if not job["generation"] and not search_only:
+        config["output_month"] = month_folder(now)
+    expires = now + config["lease_seconds"]
+    if job["mode"] == "production" and route.get("in_progress") and not job["generation"]:
+        payload = encode({"status_id": route["in_progress"]})
+        db.execute(
+            "INSERT INTO designer_outbox(job_id,operation,payload) VALUES(?, 'start_status', ?)",
+            (job["id"], payload),
+        )
+        expires = None
     db.execute(
         """UPDATE designer_jobs SET state='processing',generation=generation+1,seq=-1,stage=NULL,
-        worker_id=?, expires_at=? WHERE id=?""",
-        (worker["id"], now + json.loads(job["config"])["lease_seconds"], job["id"]),
+        worker_id=?, expires_at=?,config=? WHERE id=?""",
+        (worker["id"], expires, encode(config), job["id"]),
     )
+    if expires is None:
+        log(db, job["id"], "starting", worker=worker["id"])
+        return None
     log(db, job["id"], "processing", worker=worker["id"], generation=job["generation"] + 1)
     return context(db, job_for(db, job["id"], worker["id"]))
 
@@ -227,9 +268,7 @@ def publication(db, job, data, now):
     plan = plan_items(db, job, data.items)
     if not any(x["reason"] is None for x in plan):
         raise HTTPException(422, "No prepared layouts")
-    previous = db.execute(
-        "SELECT id,plan FROM designer_publications WHERE job_id=?", (job["id"],)
-    ).fetchone()
+    previous = db.execute("SELECT id,plan FROM designer_publications WHERE job_id=?", (job["id"],)).fetchone()
     if previous:
         if previous["plan"] != encode(plan):
             conflict("Publication plan already fixed")
@@ -328,9 +367,7 @@ def complete(db, job, data, now):
             conflict("Publication plan mismatch")
     elif pub or data.publication_id or data.folder:
         conflict("All layouts refused; publication not permitted")
-    layouts = dict(
-        db.execute("SELECT position,layout FROM designer_job_items WHERE job_id=?", (job["id"],))
-    )
+    layouts = dict(db.execute("SELECT position,layout FROM designer_job_items WHERE job_id=?", (job["id"],)))
     numbers, previews = [], {}
     for item in sorted(data.items, key=lambda i: i.position):
         validate_files(item, json.loads(layouts[item.position]), previews)

@@ -27,7 +27,7 @@ class Orders(OneFixture):
         super().setUp()
         self.output = self.folder / "never_written"
         self.output.mkdir()
-        self.order = self.output / "Test-1"
+        self.order = self.output / "Декабрь 2026" / "Test-1"
         self.source = picture(self.root, "test/AB-10 Лес.png", (450, 300))
         self.enterContext(
             patch("httpx.HTTPTransport.handle_request", side_effect=AssertionError("External HTTP"))
@@ -120,6 +120,7 @@ class Orders(OneFixture):
         self.assertEqual(self.state.get("results")[0]["candidates"][0]["width"], 450)
 
     def test_exclusive_windows_order_lock(self):
+        self.order.parent.mkdir()
         with (
             publication.order_lock(self.order),
             self.assertRaises(OSError),
@@ -165,6 +166,19 @@ class Orders(OneFixture):
         self.enqueue(GOOD, mode="production")
         self.production().tick()
         self.assertTrue((self.order / "5/Исходник/Макет 14 10 х 10.tiff").exists())
+
+    def test_month_rollover_includes_manual_and_legacy_numbers(self):
+        legacy = self.output / "Test-1/4/Исходник/Макет 10 Лес.psd"
+        legacy.parent.mkdir(parents=True)
+        legacy.touch()
+        self.enqueue(GOOD)
+        self.worker.tick()
+        self.assertTrue((self.order / "5/Исходник/Макет 11 10 х 10.tiff").exists())
+        self.now += 31 * 86400
+        self.enqueue(GOOD)
+        self.worker.tick()
+        january = self.output / "Январь 2027/Test-1"
+        self.assertTrue((january / "6/Исходник/Макет 12 10 х 10.tiff").exists())
 
     def test_no_success_no_folder_or_publication(self):
         (self.root / "Брак.jpg").write_bytes(b"bad")
@@ -339,7 +353,7 @@ class Orders(OneFixture):
         application.processEvents()
         self.assertEqual(self.http.calls, [])
         result = Path(monitor.trial_result.text())
-        self.assertTrue(result.is_relative_to(self.output))
+        self.assertTrue(result.is_relative_to(self.output / "Декабрь 2026"))
         self.assertEqual(len(list(result.rglob("*.tiff"))), 1)
         self.assertEqual(len(list(result.rglob("*.jpg"))), 3)
         self.assertFalse(self.state.get("trial"))

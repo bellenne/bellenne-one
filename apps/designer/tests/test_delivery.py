@@ -5,7 +5,17 @@ from unittest.mock import patch
 
 import httpx
 from fastapi.testclient import TestClient
-from test_server import ADMIN, DesignerFixture, archive, field, result, sha, spec
+from test_server import (
+    ADMIN,
+    API,
+    ROUTE,
+    DesignerFixture,
+    archive,
+    field,
+    result,
+    sha,
+    spec,
+)
 
 from apps.designer.app import connections, delivery, notices
 from apps.designer.app.connections import disk_archive, send_message
@@ -132,11 +142,89 @@ class Delivery(DesignerFixture):
             self.addCleanup(self.db.engine.dispose)
         self.assertEqual(self.actions, ["upload_zip", "publish_zip", "note", "clear", "status"])
         self.assertEqual(list(self.notes), ["https://disk.invalid/client"])
-        self.assertEqual(self.disk.call_args.args[2], "disk:/amoCRM/Сделки/3/3_3.zip")
+        self.assertEqual(self.disk.call_args.args[2], "disk:/amoCRM/Сделки/3/3 3.zip")
         self.assertEqual(self.crm.return_value["status_id"], 20)
         self.assertEqual(self.detail(job)["state"], "finished")
         self.assertEqual(len(self.detail(job)["delivery"]), 5)
         self.assertFalse(self.send())
+
+    def reserve(self):
+        self.admin("PUT", "/admin/routes/1/2", dict(ROUTE, enabled=True, in_progress=15))
+        job = self.ingest(spec())
+        worker = self.worker()
+        self.assertFalse(self.actions)
+        for _ in range(2):
+            self.assertEqual(self.client.post(API + "/jobs/claim", headers=worker).status_code, 204)
+        self.assertEqual([o["operation"] for o in self.detail(job)["delivery"]], ["start_status"])
+        return job, worker
+
+    def test_start_status_lost_response_and_success(self):
+        job, worker = self.reserve()
+        self.lose = {"status"}
+        self.assertTrue(self.step())
+        self.assertEqual(self.crm.return_value["status_id"], 15)
+        self.now += 60
+        self.assertTrue(self.step())
+        j = self.claim(worker)
+        self.assertEqual(j["job_id"], job)
+        self.assertEqual(self.claim(worker), j)
+        self.assertEqual(self.actions, ["status"])
+        pub = self.post(worker, j, "publication", {"items": [{"position": 1}]})
+        row, previews = result()
+        self.upload(worker, j, archive(previews))
+        self.post(worker, j, "complete", pub | {"folder": 2, "items": [row]})
+        self.drain()
+        self.assertEqual(self.actions, ["status", "upload_zip", "publish_zip", "note", "clear", "status"])
+        self.assertEqual(self.disk.call_args.args[2], "disk:/amoCRM/Сделки/3/3 2.zip")
+        self.assertEqual(self.crm.return_value["status_id"], 20)
+        artifact = self.detail(job)["artifacts"][0]
+        response = self.client.get(f"/admin/artifacts/{artifact['id']}", headers=ADMIN)
+        self.assertIn("3%202.zip", response.headers["content-disposition"])
+
+    def test_start_status_respects_manual_transition(self):
+        job, worker = self.reserve()
+        self.crm.return_value["status_id"] = 88
+        self.drain()
+        self.assertFalse(self.actions)
+        self.assertEqual(self.detail(job)["state"], "cancelled")
+        self.assertEqual(self.client.post(API + "/jobs/claim", headers=worker).status_code, 204)
+        with self.db.transaction(write=False) as db:
+            self.assertFalse(db.execute("SELECT * FROM designer_order_locks").fetchall())
+
+    def test_empty_and_invalid_do_not_start(self):
+        self.admin("PUT", "/admin/routes/1/2", dict(ROUTE, enabled=True, in_progress=15))
+        for value, expected in (("", 40), ("invalid", 50)):
+            job = self.ingest(value)
+            self.drain()
+            self.assertEqual(self.crm.return_value["status_id"], expected)
+            self.assertEqual([d["operation"] for d in self.detail(job)["delivery"]], ["move_status"])
+
+    def test_rejected_start_uses_error_route(self):
+        job, _ = self.reserve()
+        self.amo.update_lead.side_effect = RuntimeError("amoCRM API returned HTTP 422: private")
+        self.step()
+        self.assertEqual(self.detail(job)["outcome"], "error")
+        self.assertNotIn("private", self.detail(job)["report"])
+        self.amo.update_lead.side_effect = None
+        self.step()
+        self.amo.update_lead.assert_called_with("3", {"status_id": 50})
+
+    def test_private_provider_error_becomes_useful_report(self):
+        job = self.prepare("success")
+        request = httpx.Request("GET", "https://disk.invalid/private-token")
+        self.disk.side_effect = httpx.HTTPStatusError(
+            "private-token", request=request, response=httpx.Response(401, request=request)
+        )
+        self.drain()
+        self.monitor()
+        self.send()
+        report = self.notify.call_args.args[2]
+        for part in ("Заказ 3", "1 из 1", "ZIP", "HTTP 401", "Подключите", "попытка 1", "проверка", "МСК"):
+            self.assertIn(part, report)
+        self.assertNotIn("private-token", report)
+        self.assertNotIn("private-token", str(self.detail(job)))
+        self.assertIn("HTTP 401", self.detail(job)["report"])
+        self.assertIn("HTTP 401", self.admin("GET", "/admin/monitor")["incidents"][0]["report"])
 
     def test_partial_and_mattermost_retry(self):
         job = self.prepare("partial")
@@ -162,6 +250,8 @@ class Delivery(DesignerFixture):
         self.send()
         self.assertEqual(self.notify.call_args.args[1], "work")
         self.assertIn("Заказ 3 · готово 1/2", self.notify.call_args.args[2])
+        self.assertIn("Папка 3, макеты 11", self.notify.call_args.args[2])
+        self.assertIn("Строка 2 · исходник не найден", self.notify.call_args.args[2])
         self.assertIn("https://sample.amocrm.ru/leads/detail/3", self.notify.call_args.args[2])
         self.assertFalse(self.send())
         self.assertNotIn("hooks/private", str(self.detail(job)))
@@ -320,6 +410,34 @@ class Delivery(DesignerFixture):
             ).status_code,
             422,
         )
+
+    def test_upgrade_recovers_an_existing_archive_with_old_name(self):
+        job = self.prepare("success")
+        self.admin("PUT", "/admin/connections", {"disk": "mock"})
+        with self.db.transaction() as db:
+            db.execute("DELETE FROM designer_schema_versions WHERE version='008_disk_oauth'")
+            db.execute("DROP TABLE designer_disk_authorizations")
+            db.execute("UPDATE designer_outbox SET attempts=1,state='unknown',retry_at=0 WHERE job_id=?", (job,))
+            checksum = db.execute("SELECT sha256 FROM designer_artifacts WHERE job_id=?", (job,)).fetchone()[0]
+        self.db.migrate()
+        paths = []
+
+        def handle(req):
+            paths.append(req.url.params["path"])
+            if paths[-1].endswith("3 3.zip"):
+                return httpx.Response(404)
+            return httpx.Response(200, json={"sha256": checksum, "public_url": "https://disk.invalid/client"})
+
+        client = httpx.Client
+        self.disk.side_effect = disk_archive
+        with patch(
+            "apps.proof.app.yandex_disk.httpx.Client",
+            side_effect=lambda **kw: client(transport=httpx.MockTransport(handle)),
+        ):
+            self.drain()
+        self.assertEqual(self.detail(job)["state"], "finished")
+        self.assertEqual([p.split("/")[-1] for p in paths], ["3 3.zip", "3_3.zip", "3_3.zip"])
+        self.assertEqual(self.actions, ["note", "clear", "status"])
 
     def test_proof_disk_transport_reconciles_lost_put_and_publish(self):
         self.admin("PUT", "/admin/connections", {"disk": "mock"})

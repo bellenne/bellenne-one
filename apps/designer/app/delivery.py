@@ -54,15 +54,20 @@ def remaining(job, items, folder):
     good = [str(row["result_number"]) for row in items if row["result_number"]]
     header = f"Заказ {job['order_number']} · готово {len(good)}/{len(items)}"
     lines = [header]
+    summary = [header]
     if good:
-        lines.append(f"Папка {folder}, макеты " + ", ".join(good))
-    reasons = []
+        month = json.loads(job["config"]).get("output_month")
+        location = f"Папка {folder}, макеты " + ", ".join(good)
+        if month:
+            location += f" · {month} / {job['order_number']} / {folder}"
+        lines.append(location)
+        summary.append(location)
     for row in items:
         if row["result_number"]:
             continue
         item = json.loads(row["layout"])
         reason = REASONS[json.loads(row["result"])["reason"]]
-        reasons.append(reason)
+        summary.append(f"Строка {row['position']} · {reason}")
         crop = (
             "вместить с искажением" if item["fit_all"] else "по пропорциям, " + CROPS[item["crop_position"]]
         )
@@ -72,7 +77,7 @@ def remaining(job, items, folder):
             f"{crop} · зеркало {'да' if item['mirror'] else 'нет'} · разметка {panels} · {reason}"
         )
     lines.append("Редакция " + job["request_id"])
-    return "\n".join(lines), header + " · " + ", ".join(dict.fromkeys(reasons))
+    return "\n".join(lines), "\n".join(summary)
 
 
 def current(lead, job, route, operation, target, attempt, previously_cleared=False):
@@ -102,9 +107,12 @@ def current(lead, job, route, operation, target, attempt, previously_cleared=Fal
                 raise Superseded from exc
         else:
             raise Superseded
-    if operation == "move_status" and attempt > 1 and lead["status_id"] == target:
+    if operation in ("move_status", "start_status") and attempt > 1 and lead["status_id"] == target:
         return True
-    if lead["status_id"] != route["input_status"]:
+    expected = route["input_status"]
+    if operation != "start_status" and route.get("started"):
+        expected = route["in_progress"]
+    if lead["status_id"] != expected:
         raise Superseded
     return operation == "clear_field" and cleared
 
@@ -113,7 +121,10 @@ def claim(database, now):
     with database.transaction() as db:
         row = db.execute(
             """SELECT o.* FROM designer_outbox o JOIN designer_jobs j ON j.id=o.job_id
-            WHERE j.mode='production' AND j.state='finalizing'
+            WHERE j.mode='production' AND (
+                (o.operation='start_status' AND j.state='processing' AND j.expires_at IS NULL)
+                OR (o.operation!='start_status' AND j.state='finalizing')
+            )
             AND (o.state='pending' OR (o.state IN ('running','unknown','retry_wait') AND o.retry_at<=?))
             ORDER BY o.id LIMIT 1""",
             (now,),
@@ -149,7 +160,7 @@ def execute(database, row, job):
 
         if reconciled():
             return {"verified": True}
-        if operation == "move_status":
+        if operation in ("start_status", "move_status"):
             crm.update_lead(lead_id, {"status_id": target})
             return {"status_id": target}
         if operation == "clear_field":
@@ -168,9 +179,16 @@ def execute(database, row, job):
                 if not archive or job["outcome"] != "success":
                     raise connections.ArchiveConflict
                 order = job["order_number"]
-                remote = disk_path(
-                    route.get("disk_root", "amoCRM/Сделки"), order, f"{order}_{archive['folder']}.zip"
-                )
+                root = route.get("disk_root", "amoCRM/Сделки")
+                remote = disk_path(root, order, f"{order} {archive['folder']}.zip")
+                legacy = disk_path(root, order, f"{order}_{archive['folder']}.zip")
+                if operation == "publish_zip":
+                    uploaded = db.execute(
+                        "SELECT checkpoint FROM designer_outbox WHERE job_id=? AND operation='upload_zip' AND state='done'",
+                        (job["id"],),
+                    ).fetchone()
+                    if uploaded and json.loads(uploaded[0]).get("path") == legacy:
+                        remote = legacy
             elif operation == "note_link":
                 published = db.execute(
                     """SELECT checkpoint FROM designer_outbox
@@ -184,6 +202,10 @@ def execute(database, row, job):
                 raise ValueError("Unknown operation")
         if operation in ("upload_zip", "publish_zip"):
             try:
+                if operation == "upload_zip" and payload.get("legacy_zip"):
+                    return connections.disk_archive(
+                        database, operation, remote, archive["sha256"], legacy=legacy
+                    )
                 return connections.disk_archive(database, operation, remote, archive["sha256"])
             except connections.ArchiveConflict:
                 raise
@@ -214,6 +236,15 @@ def advance(db, row, job, checkpoint, now):
     )
     log(db, job["id"], "delivered", operation=op)
     notices.resolve(db, f"job-{job['id']}", op, now)
+    if op == "start_status":
+        config = json.loads(job["config"])
+        expires = now + config["lease_seconds"] + config.get("polling_seconds", 5)
+        db.execute(
+            "UPDATE designer_jobs SET route=?,expires_at=? WHERE id=?",
+            (encode(dict(json.loads(job["route"]), started=True)), expires, job["id"]),
+        )
+        log(db, job["id"], "processing", worker=job["worker_id"])
+        return
     if op in NEXT:
         db.execute(
             "INSERT INTO designer_outbox(job_id,operation,payload) VALUES(?,?,?)",
@@ -227,13 +258,16 @@ def advance(db, row, job, checkpoint, now):
         notices.enqueue(db, f"handoff-{job['id']}", "work", summary, job["id"])
 
 
-def failed(db, row, job, now, permanent, disk_failure):
+def failed(db, row, job, now, permanent, disk_failure, reason):
     op = row["operation"]
     delays = json.loads(job["config"])["retry_seconds"]
     attempt = row["attempts"]
+    db.execute("UPDATE designer_outbox SET checkpoint=? WHERE id=?", (encode({"reason": reason}), row["id"]))
     if job["outcome"] != "error" and (permanent or (disk_failure and attempt > len(delays))):
         db.execute("UPDATE designer_outbox SET state='failed',retry_at=NULL WHERE id=?", (row["id"],))
-        db.execute("UPDATE designer_jobs SET outcome='error' WHERE id=?", (job["id"],))
+        db.execute("UPDATE designer_jobs SET outcome='error',state='finalizing' WHERE id=?", (job["id"],))
+        if op == "start_status":
+            db.execute("DELETE FROM designer_order_locks WHERE job_id=?", (job["id"],))
         error = {"outcome": "error", "status_id": json.loads(job["route"])["error"]}
         if op == "move_status":
             error["cleared"] = job["outcome"] in ("success", "partial", "manual")
@@ -252,7 +286,7 @@ def failed(db, row, job, now, permanent, disk_failure):
             "UPDATE designer_outbox SET state='unknown',retry_at=? WHERE id=?", (now + delay, row["id"])
         )
     notices.incident(db, f"job-{job['id']}", op, now, job["id"])
-    log(db, job["id"], "delivery_failed", operation=op, attempt=attempt)
+    log(db, job["id"], "delivery_failed", operation=op, attempt=attempt, reason=reason)
 
 
 def deliver_one(database, clock=time.time):
@@ -262,17 +296,23 @@ def deliver_one(database, clock=time.time):
     row, job = assignment
     result = None
     cancelled = permanent = disk_failure = False
+    reason = "Проверьте доступ к amoCRM и подключение в настройках."
     try:
         result = execute(database, row, job)
     except Superseded:
         cancelled = True
     except connections.ArchiveConflict:
         permanent = True
-    except DiskUnavailable:
+        reason = "Архив отсутствует или контрольная сумма отличается. Проверьте файлы заказа."
+    except DiskUnavailable as exc:
         disk_failure = True
+        reason = connections.disk_reason(exc.__cause__)
     except RuntimeError as exc:
         # Proof's API error includes the status before any private response detail.
-        permanent = bool(re.match(r"amoCRM API returned HTTP (400|422)\b", str(exc)))
+        match = re.match(r"amoCRM API returned HTTP ([0-9]{3})\b", str(exc))
+        if match:
+            permanent = match[1] in ("400", "422")
+            reason = f"amoCRM вернула HTTP {match[1]}. Проверьте подключение, права и маршрут."
     except Exception:  # noqa: BLE001 -- persist the operation code only
         result = None
     with database.transaction() as db:
@@ -283,6 +323,7 @@ def deliver_one(database, clock=time.time):
             return True
         now = int(clock())
         if cancelled:
+            db.execute("DELETE FROM designer_order_locks WHERE job_id=?", (job["id"],))
             db.execute("UPDATE designer_jobs SET state='cancelled' WHERE id=?", (job["id"],))
             db.execute(
                 "UPDATE designer_outbox SET state='cancelled',retry_at=NULL WHERE id=?", (row["id"],)
@@ -292,5 +333,5 @@ def deliver_one(database, clock=time.time):
         elif result is not None:
             advance(db, row, job, result, now)
         else:
-            failed(db, row, job, now, permanent, disk_failure)
+            failed(db, row, job, now, permanent, disk_failure, reason)
     return True

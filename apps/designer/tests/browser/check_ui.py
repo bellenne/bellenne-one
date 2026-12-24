@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from fastapi.testclient import TestClient
@@ -221,6 +222,9 @@ def check_admin(browser, client):
     page.click("#open-connections")
     page.wait_for_selector("#connections")
     assert page.url.endswith("/designer/#settings")
+    assert page.locator("#disk-oauth code").inner_text() == ORIGIN + "/designer/oauth/yandex"
+    assert page.locator("#disk-oauth [name=client_secret]").get_attribute("type") == "password"
+    assert page.is_visible("#check-disk")
     page.evaluate("""() => Object.defineProperty(navigator, 'clipboard', {
         value: {writeText: async text => {window.copied = text}}
     })""")
@@ -228,6 +232,8 @@ def check_admin(browser, client):
     page.fill("#connections [name=amo_url]", "https://sample.amocrm.ru/")
     page.fill("#connections [name=amo]", "private-amo-token")
     page.fill("#connections [name=disk]", "private-disk-token")
+    page.click("#check-disk")
+    page.get_by_text("Токен работает. Сохраните подключения.").wait_for()
     page.click("#generate-webhook")
     webhook = page.input_value("#connections [name=webhook_secret]")
     assert webhook and page.is_enabled("#copy-webhook")
@@ -275,6 +281,7 @@ def check_admin(browser, client):
     assert not page.locator("[data-route] [name=order_field]").count()
     for key, value in {
         "input_status": 1,
+        "in_progress": 6,
         "success": 2,
         "designer": 3,
         "manager": 4,
@@ -286,6 +293,7 @@ def check_admin(browser, client):
     page.click("[data-route] button")
     page.locator("#feedback").get_by_text("Сохранено", exact=True).wait_for()
     assert page.input_value("[name=spec_field]") == "61"
+    assert page.input_value("[name=in_progress]") == "6"
     page.click("[data-tab=trial]")
     page.fill("textarea", '[{"query":"Синтетика","width":30,"height":30}]')
     page.click("#trial button")
@@ -318,7 +326,7 @@ if __name__ == "__main__":
                     ],
                     "statuses": [
                         {"id": i, "pipeline_id": 7, "pipeline_name": "Тест", "name": str(i), "sort": i}
-                        for i in range(1, 6)
+                        for i in range(1, 7)
                     ],
                 }
                 with app.state.database.transaction() as db:
@@ -326,7 +334,10 @@ if __name__ == "__main__":
                         "INSERT INTO designer_catalogs(account_id,catalog) VALUES(1,?)",
                         (json.dumps(catalog),),
                     )
-                check_admin(browser, client)
+                with patch("apps.designer.app.connections.check_disk") as check:
+                    check_admin(browser, client)
+                    assert check.call_count == 2
+                    check.assert_called_with("private-disk-token")
         finally:
             browser.close()
     print("Widget and One checks passed")

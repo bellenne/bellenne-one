@@ -1,10 +1,15 @@
 import hashlib
+import json
 import os
 import re
+import threading
+import time
 from pathlib import PurePosixPath
 from types import SimpleNamespace
 from urllib.parse import urlsplit
+from uuid import uuid4
 
+import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException
 from pydantic import Field, SecretStr
@@ -140,6 +145,14 @@ def save_credentials(database, values):
         url = _validate_account(account, data.get("amo_url", current["amo_url"]))
         encrypted = dict(db.execute("SELECT name,encrypted FROM designer_connections"))
         _check_switch(db, current, account, url, encrypted, changes)
+        if "disk" in changes:
+            if changes["disk"]:
+                try:
+                    validate_disk_token(changes["disk"])
+                except DiskAccessError as exc:
+                    raise HTTPException(422, str(exc)) from None
+            changes["disk_oauth"] = None
+            db.execute("DELETE FROM designer_disk_authorizations")
         if not account and current["account"]:
             changes.update(amo=None, webhook_secret=None)
         if not account and (changes.get("amo") or changes.get("webhook_secret")):
@@ -211,19 +224,145 @@ def send_message(database, channel, text):
     )
 
 
+class DiskAccessError(Exception):
+    """The message is a controlled, user-facing reason without provider data."""
+
+
+def validate_disk_token(token):
+    if re.fullmatch(r"[a-fA-F0-9]{32}", token):
+        raise DiskAccessError("Для Client ID нажмите «Подключить через Яндекс». Здесь нужен OAuth-токен.")
+    if not token or not token.isascii() or not token.isprintable() or any(c.isspace() for c in token):
+        raise DiskAccessError("Укажите OAuth-токен Яндекс Диска без пробелов.")
+
+
+def check_disk(token):
+    validate_disk_token(token)
+    try:
+        with YandexDiskClient(token, timeout_seconds=15) as disk:
+            # Request metadata and a single-use upload URL. No file is written.
+            resources = YANDEX_DISK_API_URL + "/resources"
+            disk.client.get(
+                resources, headers=disk.headers, params={"path": "disk:/", "fields": "type"}
+            ).raise_for_status()
+            disk.client.get(
+                resources + "/upload",
+                headers=disk.headers,
+                params={"path": f"disk:/.designer-check-{uuid4().hex}.zip", "overwrite": "false"},
+            ).raise_for_status()
+    except (RuntimeError, httpx.HTTPError, ValueError) as exc:
+        raise DiskAccessError(disk_reason(exc)) from exc
+
+
+def disk_reason(exc):
+    if isinstance(exc, DiskAccessError):
+        return str(exc)
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+    elif isinstance(exc, httpx.TimeoutException):
+        return "Яндекс Диск не ответил вовремя. Проверьте соединение."
+    else:
+        match = re.match(r"Яндекс.Диск: [^:]+? HTTP ([0-9]{3})", str(exc))
+        status = int(match[1]) if match else None
+    reasons = {
+        401: "Яндекс Диск отклонил токен (HTTP 401). Подключите аккаунт заново.",
+        403: "Яндекс Диск запретил операцию (HTTP 403). Проверьте права на чтение и запись.",
+        409: "Конфликт пути на Яндекс Диске (HTTP 409). Проверьте папку заказа.",
+        429: "Яндекс Диск ограничил частоту запросов (HTTP 429).",
+        507: "На Яндекс Диске закончилось место (HTTP 507).",
+    }
+    if status:
+        return reasons.get(status, f"Яндекс Диск вернул HTTP {status}.")
+    return "Проверьте доступ сервера к Яндекс Диску и настройки подключения."
+
+
+def exchange_disk_token(credentials, **params):
+    try:
+        response = httpx.post(
+            "https://oauth.yandex.ru/token",
+            data={
+                "client_id": credentials["client_id"],
+                "client_secret": credentials["client_secret"],
+                **params,
+            },
+            timeout=15,
+            follow_redirects=False,
+        )
+        response.raise_for_status()
+        body = response.json()
+        token = body["access_token"]
+        if not isinstance(token, str) or not token:
+            raise ValueError
+        validate_disk_token(token)
+        expires = int(body.get("expires_in", 0))
+        bundle = dict(credentials, expires_at=int(time.time()) + expires if expires else 0)
+        if body.get("refresh_token"):
+            bundle["refresh_token"] = body["refresh_token"]
+        return token, bundle
+    except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+        raise DiskAccessError(
+            "Яндекс не выдал токен. Проверьте Client ID и Client Secret и повторите вход."
+        ) from exc
+
+
+def store_disk(db, database, token, bundle):
+    cipher = _cipher(database)
+    for name, value in (("disk", token), ("disk_oauth", json.dumps(bundle))):
+        db.execute(
+            "INSERT OR REPLACE INTO designer_connections VALUES(?,?)",
+            (name, cipher.encrypt(value.encode())),
+        )
+
+
+_disk_lock = threading.Lock()
+
+
+def disk_token(database):
+    # The delivery loop and UI check may need a refresh at the same time.
+    with _disk_lock:
+        with database.transaction(write=False) as db:
+            row = db.execute("SELECT encrypted FROM designer_connections WHERE name='disk_oauth'").fetchone()
+            try:
+                current = _secret(database, db, "disk")
+                bundle = json.loads(_cipher(database).decrypt(row[0])) if row else {}
+            except (InvalidToken, ValueError) as exc:
+                raise DiskAccessError("Подключите Яндекс Диск в настройках Автодизайна.") from exc
+        expires = bundle.get("expires_at")
+        if not expires or expires > time.time() + 300 or not bundle.get("refresh_token"):
+            return current
+        token, updated = exchange_disk_token(
+            bundle, grant_type="refresh_token", refresh_token=bundle["refresh_token"]
+        )
+        with database.transaction() as db:
+            latest = db.execute(
+                "SELECT encrypted FROM designer_connections WHERE name='disk_oauth'"
+            ).fetchone()
+            if not latest or latest[0] != row[0]:
+                raise DiskAccessError("Подключение Яндекс Диска изменилось. Повторите операцию.")
+            store_disk(db, database, token, updated)
+        return token
+
+
 class ArchiveConflict(Exception):
     pass
 
 
-def disk_archive(database, operation, remote, sha):
+def disk_archive(database, operation, remote, sha, *, legacy=None):
     # Reconcile a lost PUT before repeating it. Proof handles the upload URL
     # validation, parent folders, binary transfer and publication.
-    with YandexDiskClient(secret(database, "disk"), timeout_seconds=90) as disk:
-        response = disk.client.get(
-            YANDEX_DISK_API_URL + "/resources",
-            headers=disk.headers,
-            params={"path": remote, "fields": "sha256,public_url,type"},
-        )
+    with YandexDiskClient(disk_token(database), timeout_seconds=90) as disk:
+
+        def metadata(path):
+            return disk.client.get(
+                YANDEX_DISK_API_URL + "/resources",
+                headers=disk.headers,
+                params={"path": path, "fields": "sha256,public_url,type"},
+            )
+
+        response = metadata(remote)
+        if legacy and response.status_code == 404:
+            response = metadata(legacy)
+            if response.status_code != 404:
+                remote = legacy
         if response.status_code == 404:
             if operation != "upload_zip":
                 raise RuntimeError("Archive not visible")
