@@ -224,6 +224,8 @@ class Delivery(DesignerFixture):
         self.drain()
         self.monitor()
         self.send()
+        self.assertEqual(self.notify.call_args.args[1], "work")
+        self.assertFalse(self.send())
         report = self.notify.call_args.args[2]
         for part in ("Заказ 3", "1 из 1", "ZIP", "HTTP 401", "Подключите", "попытка 1", "проверка", "МСК"):
             self.assertIn(part, report)
@@ -417,13 +419,85 @@ class Delivery(DesignerFixture):
         self.assertEqual(self.actions, [])
         self.assertEqual(self.detail(job)["state"], "cancelled")
 
-    def test_disk_collision_routes_to_technical(self):
+    def test_publish_failure_reminders_and_recovery_go_only_to_designers(self):
+        job = self.prepare("success")
+        self.step()
+        self.disk.side_effect = [httpx.ReadTimeout("private"), {"url": "https://disk.invalid/link"}]
+        self.step()
+        self.monitor()
+        self.monitor()
+        self.assertTrue(self.send())
+        self.assertFalse(self.send())
+        self.now += 3601
+        self.monitor()
+        self.assertTrue(self.send())
+        self.now += 1
+        self.drain()
+        self.monitor()
+        self.assertTrue(self.send())
+        self.monitor()
+        self.assertFalse(self.send())
+        self.assertEqual(self.detail(job)["outcome"], "success")
+        self.assertEqual(self.notify.call_count, 3)
+        for call, prefix in zip(
+            self.notify.call_args_list, ("Автодизайн", "Напоминание", "Восстановлено"), strict=True
+        ):
+            _, channel, body = call.args
+            self.assertEqual(channel, "work")
+            self.assertIn(prefix + " · Ошибка публикации на Диске", body)
+            self.assertIn("https://sample.amocrm.ru/leads/detail/3", body)
+
+    def test_pending_disk_message_changes_channel_without_requeueing(self):
+        job = self.prepare("success")
+        self.disk.side_effect = httpx.ReadTimeout("private")
+        self.step()
+        self.monitor()
+        message = self.detail(job)["messages"][0]
+        self.assertEqual(message["channel"], "work")
+        with self.db.transaction() as db:
+            db.execute("UPDATE designer_messages SET channel='technical' WHERE id=?", (message["id"],))
+        self.notify.side_effect = [httpx.ReadTimeout("lost reply"), None]
+        self.assertTrue(self.send())
+        self.assertEqual(self.notify.call_args.args[1], "work")
+        self.now += 3601
+        self.monitor()
+        self.assertFalse(self.send())
+        self.notify.assert_called_once()
+        saved = self.detail(job)["messages"]
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(
+            (saved[0]["id"], saved[0]["channel"], saved[0]["state"]), (message["id"], "work", "unknown")
+        )
+
+    def test_disk_collision_alerts_designers_and_keeps_error_status(self):
         job = self.prepare("success")
         self.disk.side_effect = connections.ArchiveConflict()
         self.drain()
         self.assertEqual(self.detail(job)["outcome"], "error")
         self.assertEqual(self.actions, ["status"])
         self.assertEqual(self.crm.return_value["status_id"], 50)
+        self.monitor()
+        self.assertTrue(self.send())
+        self.assertEqual(self.notify.call_args.args[1], "work")
+        self.assertFalse(self.send())
+
+    def test_disk_and_crm_failures_on_same_order_have_separate_messages(self):
+        job = self.prepare("success")
+        self.disk.side_effect = connections.ArchiveConflict()
+        self.amo.update_lead.side_effect = RuntimeError("amoCRM API returned HTTP 503.")
+        self.drain()
+        self.monitor()
+        self.assertTrue(self.send())
+        self.assertTrue(self.send())
+        self.assertFalse(self.send())
+        messages = {call.args[1]: call.args[2] for call in self.notify.call_args_list}
+        self.assertIn("контрольная сумма", messages["work"])
+        self.assertNotIn("HTTP 503", messages["work"])
+        self.assertIn("HTTP 503", messages["technical"])
+        self.assertNotIn("контрольная сумма", messages["technical"])
+        report = self.detail(job)["report"]
+        self.assertIn("HTTP 503", report)
+        self.assertIn("контрольная сумма", report)
 
     def test_crm_rejection_keeps_field_and_sets_error(self):
         job = self.prepare("manual")
@@ -442,9 +516,20 @@ class Delivery(DesignerFixture):
             self.now += 60
         self.assertEqual(self.detail(job)["outcome"], "success")
         self.disk.assert_not_called()
+        self.monitor()
+        self.assertTrue(self.send())
+        self.assertEqual(self.notify.call_args.args[1], "technical")
+        self.assertIn("HTTP 503", self.notify.call_args.args[2])
+        self.assertNotIn("Ошибка загрузки на Диск", self.notify.call_args.args[2])
+        self.now += 1
         self.amo.get_lead.side_effect = lambda lead: self.crm.return_value
         self.drain()
         self.assertEqual(self.detail(job)["state"], "finished")
+        self.monitor()
+        self.assertTrue(self.send())
+        self.assertIn("Восстановлено", self.notify.call_args.args[2])
+        self.assertEqual(self.notify.call_args.args[1], "technical")
+        self.assertFalse(self.send())
 
     def test_delayed_webhook_between_clear_and_status(self):
         job = self.prepare("manual")

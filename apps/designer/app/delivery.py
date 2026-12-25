@@ -208,7 +208,7 @@ def execute(database, row, job):
             )
             return {"cleared": True}
         with database.transaction(write=False) as db:
-            if operation in ("upload_zip", "publish_zip"):
+            if operation in notices.DISK_OPERATIONS:
                 archive = db.execute(
                     """SELECT a.sha256,p.folder FROM designer_artifacts a
                     JOIN designer_publications p ON a.publication_id=p.id
@@ -239,7 +239,7 @@ def execute(database, row, job):
                 text, _ = manual_summary(db, job)
             else:
                 raise ValueError("Unknown operation")
-        if operation in ("upload_zip", "publish_zip"):
+        if operation in notices.DISK_OPERATIONS:
             try:
                 if operation == "upload_zip" and payload.get("legacy_zip"):
                     return connections.disk_archive(
@@ -306,7 +306,12 @@ def failed(db, row, job, now, permanent, disk_failure, reason):
     op = row["operation"]
     delays = json.loads(job["config"])["retry_seconds"]
     attempt = row["attempts"]
-    db.execute("UPDATE designer_outbox SET checkpoint=? WHERE id=?", (encode({"reason": reason}), row["id"]))
+    # Both Disk steps first read the lead. A failure there belongs to the CRM channel.
+    code = "check_lead" if op in notices.DISK_OPERATIONS and not disk_failure else op
+    db.execute(
+        "UPDATE designer_outbox SET checkpoint=? WHERE id=?",
+        (encode({"reason": reason, "incident_code": code}), row["id"]),
+    )
     if job["outcome"] != "error" and (permanent or (disk_failure and attempt > len(delays))):
         db.execute("UPDATE designer_outbox SET state='failed',retry_at=NULL WHERE id=?", (row["id"],))
         db.execute("UPDATE designer_jobs SET outcome='error',state='finalizing' WHERE id=?", (job["id"],))
@@ -331,7 +336,7 @@ def failed(db, row, job, now, permanent, disk_failure, reason):
         db.execute(
             "UPDATE designer_outbox SET state='unknown',retry_at=? WHERE id=?", (now + delay, row["id"])
         )
-    notices.incident(db, f"job-{job['id']}", op, now, job["id"])
+    notices.incident(db, f"job-{job['id']}", code, now, job["id"])
     log(db, job["id"], "delivery_failed", operation=op, attempt=attempt, reason=reason)
 
 
@@ -352,6 +357,7 @@ def deliver_one(database, clock=time.time):
     except Superseded:
         cancelled = True
     except connections.ArchiveConflict:
+        disk_failure = True
         permanent = True
         reason = "Архив отсутствует или контрольная сумма отличается. Проверьте файлы заказа."
     except DiskUnavailable as exc:
@@ -372,6 +378,8 @@ def deliver_one(database, clock=time.time):
         ).fetchone():
             return True
         now = int(clock())
+        if row["operation"] in notices.DISK_OPERATIONS and (cancelled or result is not None or disk_failure):
+            notices.resolve(db, f"job-{job['id']}", "check_lead", now)
         if cancelled:
             db.execute("DELETE FROM designer_order_locks WHERE job_id=?", (job["id"],))
             db.execute("UPDATE designer_jobs SET state='cancelled' WHERE id=?", (job["id"],))

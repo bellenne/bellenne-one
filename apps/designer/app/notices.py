@@ -7,6 +7,8 @@ import httpx
 
 from . import connections
 
+DISK_OPERATIONS = ("upload_zip", "publish_zip")
+
 LABELS = {
     "technical_error": "Ошибка ТЗ или обработки",
     "offline": "Воркер вне сети",
@@ -15,6 +17,7 @@ LABELS = {
     "retry_wait": "Технический повтор обработки",
     "intake": "Ошибка приёма amoCRM",
     "start_status": "Ошибка перевода сделки в работу",
+    "check_lead": "Ошибка проверки сделки в amoCRM",
     "upload_zip": "Ошибка загрузки на Диск",
     "publish_zip": "Ошибка публикации на Диске",
     "note_link": "Ошибка записи ссылки",
@@ -65,7 +68,7 @@ def retry_time(timestamp):
     return datetime.fromtimestamp(timestamp, ZoneInfo("Europe/Moscow")).strftime("%d.%m.%Y %H:%M:%S МСК")
 
 
-def report(db, job_id):
+def report(db, job_id, *, channel=None):
     job = db.execute("SELECT * FROM designer_jobs WHERE id=?", (job_id,)).fetchone()
     lines = [f"Заказ {job['order_number']} · задание №{job_id}"]
     if job["outcome"] == "empty":
@@ -120,8 +123,12 @@ def report(db, job_id):
                 if checkpoint.get("trigger_reset"):
                     lines.append("Флажок запуска снят.")
         elif row["state"] in ("failed", "unknown"):
-            reason = json.loads(row["checkpoint"] or "{}").get("reason", "")
-            reasons.append(f"{LABELS.get(op, op)} · попытка {row['attempts']}. {reason}".strip())
+            checkpoint = json.loads(row["checkpoint"] or "{}")
+            code = checkpoint.get("incident_code", op)
+            if channel and incident_channel(code) != channel:
+                continue
+            reason = checkpoint.get("reason", "")
+            reasons.append(f"{LABELS.get(code, code)} · попытка {row['attempts']}. {reason}".strip())
             if row["state"] == "unknown":
                 when = " в " + retry_time(row["retry_at"]) if row["retry_at"] else " при следующем опросе"
                 reasons.append("Повторная проверка" + when + ".")
@@ -171,6 +178,10 @@ def resolve(db, subject, code, now):
         WHERE subject=? AND code=? AND resolved_at IS NULL""",
         (now, subject, code),
     )
+
+
+def incident_channel(code):
+    return "work" if code in DISK_OPERATIONS else "technical"
 
 
 def monitor(db, now):
@@ -225,9 +236,11 @@ def monitor(db, now):
         else:
             prefix = "Автодизайн"
         body = f"{prefix} · {row['subject'] or row['job_id']} · {LABELS.get(row['code'], row['code'])}"
+        channel = incident_channel(row["code"])
         if row["job_id"]:
-            body = f"{prefix} · {LABELS.get(row['code'], row['code'])}\n" + report(db, row["job_id"])
-        enqueue(db, key, "technical", body, row["job_id"], row["id"])
+            summary = report(db, row["job_id"], channel=channel)
+            body = f"{prefix} · {LABELS.get(row['code'], row['code'])}\n{summary}"
+        enqueue(db, key, channel, body, row["job_id"], row["id"])
         db.execute("UPDATE designer_incidents SET reminded_at=? WHERE id=?", (now, row["id"]))
 
 
@@ -239,7 +252,9 @@ def send_one(database, clock=time.time):
             "UPDATE designer_messages SET state='unknown' WHERE state='running' AND retry_at<=?", (now,)
         )
         row = db.execute(
-            """SELECT m.*,j.lead_id,j.account_id FROM designer_messages m LEFT JOIN designer_jobs j ON j.id=m.job_id
+            """SELECT m.*,j.lead_id,j.account_id,i.code AS incident_code FROM designer_messages m
+            LEFT JOIN designer_jobs j ON j.id=m.job_id
+            LEFT JOIN designer_incidents i ON i.id=m.incident_id
             WHERE m.state='pending' AND m.retry_at<=? AND (m.job_id IS NULL OR j.mode='production')
             AND NOT EXISTS (SELECT 1 FROM designer_messages p WHERE p.incident_id=m.incident_id
                 AND p.id<m.id AND p.state!='done')
@@ -249,16 +264,18 @@ def send_one(database, clock=time.time):
         if not row:
             return False
         integration = connections.settings(db)
+        # Re-evaluate the route for messages queued before an upgrade, only when claimed.
+        channel = incident_channel(row["incident_code"]) if row["incident_code"] else row["channel"]
         db.execute(
-            "UPDATE designer_messages SET state='running',attempts=attempts+1,retry_at=? WHERE id=?",
-            (now + 120, row["id"]),
+            "UPDATE designer_messages SET state='running',channel=?,attempts=attempts+1,retry_at=? WHERE id=?",
+            (channel, now + 120, row["id"]),
         )
     state = "done"
     try:
         body = row["body"]
         if row["lead_id"] and str(row["account_id"]) == integration["account"]:
             body += f"\n{integration['amo_url']}/leads/detail/{row['lead_id']}"
-        connections.send_message(database, row["channel"], body)
+        connections.send_message(database, channel, body)
     except (
         httpx.ReadError,
         httpx.ReadTimeout,
