@@ -147,26 +147,34 @@ define(["jquery"], function ($) {
   }
 
   function readSpec(raw) {
-    const stored = raw.trim() ? JSON.parse(raw) : null;
-    if (stored) {
-      if (
+    if (typeof raw === "string" && !raw.trim()) return null;
+    let drafts;
+    try {
+      const stored = JSON.parse(raw);
+      if (!Array.isArray(stored?.layouts) || !stored.layouts.length)
+        return { invalid: true };
+      drafts = stored.layouts.map((row) => ({
+        ...blank(),
+        ...row,
+        crop_position: row?.crop_position ?? (row?.fit_all ? null : "auto"),
+      }));
+      const layouts = drafts.map(layout);
+      const invalid =
         stored.version !== 1 ||
+        typeof stored.request_id !== "string" ||
         !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(
           stored.request_id,
         ) ||
-        !Array.isArray(stored.layouts) ||
-        !stored.layouts.length
-      )
-        throw new Error("Проверьте сохранённое ТЗ.");
-      stored.layouts = stored.layouts.map((row) =>
-        layout({
-          ...blank(),
-          ...row,
-          crop_position: row.fit_all ? null : (row.crop_position ?? "auto"),
-        }),
-      );
+        Object.keys(stored).some((key) => !["version", "request_id", "layouts"].includes(key)) ||
+        drafts.some((row, i) =>
+          Object.keys(row).some((key) => !Object.hasOwn(layouts[i], key)) ||
+          (!row.panel_markup && row.panel_width !== null),
+        );
+      return { layouts, invalid };
+    } catch {
+      // Keep readable rows editable. Only an explicit save can replace the CRM field.
+      return { layouts: drafts, invalid: true };
     }
-    return stored;
   }
 
   return function DesignerWidget() {
@@ -245,10 +253,10 @@ define(["jquery"], function ($) {
           get(key).value = row[key];
         for (const [k, v] of Object.entries(cropLabels))
           get("crop").add(new Option(v, k));
-        get("mode").value = row.fit_all ? "fit" : "crop";
+        get("mode").value = row.fit_all === true ? "fit" : "crop";
         get("crop").value = row.crop_position || "auto";
-        get("mirror").checked = row.mirror;
-        get("panels").checked = row.panel_markup;
+        get("mirror").checked = row.mirror === true;
+        get("panels").checked = row.panel_markup === true;
         get("panel").value = row.panel_width ?? 100;
         function toggle() {
           get("crop").parentElement.hidden = get("mode").value === "fit";
@@ -296,7 +304,7 @@ define(["jquery"], function ($) {
         const content = JSON.stringify(layouts);
         // Reuse a revision only while it is still on the deal or a write is unconfirmed.
         const saved = readSpec(current);
-        if (JSON.stringify(saved?.layouts) !== content) {
+        if (saved?.invalid || JSON.stringify(saved?.layouts) !== content) {
           if (!pending || pending.base !== current || pending.content !== content) {
             pending = {
               base: current,
@@ -317,7 +325,7 @@ define(["jquery"], function ($) {
         if (root !== container) return;
         pending = null;
         notice.textContent =
-          "ТЗ сохранено. Переведите сделку во входной статус.";
+          "ТЗ сохранено. Если Автодизайн уже ждёт ТЗ, оставьте сделку на текущем этапе. Для первого запуска переведите её во входной статус.";
       } catch (error) {
         if (root === container) notice.textContent = error.message;
       } finally {
@@ -341,7 +349,7 @@ define(["jquery"], function ($) {
         field = fieldId;
         const stored = readSpec(value(lead));
         pending = null;
-        rows = stored ? stored.layouts : [blank()];
+        rows = stored?.layouts ?? [blank()];
         hidden = document
           .querySelector('[name="CFV[' + field + ']"]')
           ?.closest(".linked-form__field");
@@ -361,6 +369,10 @@ define(["jquery"], function ($) {
           notice.textContent = "Есть несохранённые изменения";
         };
         draw();
+        if (stored?.invalid)
+          notice.textContent = stored.layouts
+            ? "В сохранённом ТЗ есть ошибки. Проверьте макеты и нажмите «Сохранить ТЗ»."
+            : "Не удалось прочитать ТЗ. Заполните его заново и нажмите «Сохранить ТЗ».";
       } catch (error) {
         if (root === container)
           container.textContent =

@@ -28,9 +28,14 @@ class Database:
             conn.execute("PRAGMA foreign_keys=ON")
 
     @contextmanager
-    def transaction(self, *, write=True):
+    def transaction(self, *, write=True, migration=False):
         conn = self.engine.raw_connection()
         try:
+            if migration:
+                # A SQLite table rebuild must keep references to the original table name.
+                # This dedicated NullPool connection is closed after the migration.
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA foreign_keys=OFF")
             conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield conn
             conn.commit()
@@ -42,12 +47,7 @@ class Database:
 
     def migrate(self):
         self.root.mkdir(parents=True, exist_ok=True)
-        conn = self.engine.raw_connection()
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-        finally:
-            conn.close()
-        with self.transaction() as db:
+        with self.transaction(migration=True) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS designer_schema_versions
                 (version TEXT PRIMARY KEY, checksum TEXT NOT NULL, applied_at INTEGER DEFAULT (unixepoch()))""")
             files = sorted(Path(__file__).with_name("migrations").glob("*.sql"))
@@ -73,3 +73,5 @@ class Database:
                     "INSERT INTO designer_schema_versions(version,checksum) VALUES(?,?)",
                     (file.stem, checksum),
                 )
+            if len(applied) != len(files) and db.execute("PRAGMA foreign_key_check").fetchone():
+                raise RuntimeError("Designer migration left invalid references")

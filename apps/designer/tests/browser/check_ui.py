@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from fastapi.testclient import TestClient
 from playwright.sync_api import sync_playwright
 
+from apps.designer.app.intake import route_lead
 from apps.designer.app.main import create_app
 
 ROOT = Path("apps/designer/widget")
@@ -114,6 +115,7 @@ def check_widget(browser, jquery):
         return json.loads(patches[-1]["custom_fields_values"][0]["values"][0]["value"])
 
     first = save()
+    assert "оставьте сделку на текущем этапе" in page.locator("[role=status]").inner_text()
     assert patches[0]["custom_fields_values"][0]["field_id"] == 60
     assert first["layouts"][1]["crop_position"] is None
     assert first["layouts"][0]["panel_width"] == 100
@@ -172,6 +174,35 @@ def check_widget(browser, jquery):
             settings,
         )
 
+    def open_invalid(raw):
+        lead["custom_fields_values"] = [{"field_id": 60, "values": [{"value": raw}]}]
+        before = len(patches)
+        reopen({"widget_code": "sample"})
+        page.wait_for_selector("[name=query]")
+        assert len(patches) == before
+
+    open_invalid("{broken")
+    assert "Не удалось прочитать ТЗ" in page.locator("[role=status]").inner_text()
+    page.fill("[name=query]", "Исправление")
+    page.fill("[name=width]", "200")
+    page.click("[data-save]")
+    page.get_by_text("Укажите ширину и высоту", exact=False).wait_for()
+    assert len(patches) == written and page.input_value("[name=query]") == "Исправление"
+    page.fill("[name=height]", "250")
+    fixed = save()
+    assert fixed["layouts"][0]["height"] == 250
+    open_invalid(json.dumps(fixed | {"request_id": "invalid"}))
+    assert page.input_value("[name=query]") == "Исправление"
+    repaired = save()
+    assert repaired["layouts"] == fixed["layouts"] and repaired["request_id"] != fixed["request_id"]
+    row = repaired["layouts"][0]
+    open_invalid(json.dumps(repaired | {"layouts": [row, row | {"height": 0, "fit_all": "false"}]}))
+    assert page.locator("[name=mode]").last.input_value() == "crop"
+    assert page.locator("fieldset").count() == 2
+    page.locator("[name=height]").last.fill("180")
+    assert save()["layouts"] == [row, row | {"height": 180}]
+    assert len(patches) == written + 3 and lead["status_id"] == 10
+    written = len(patches)
     reopen({"storage_field_code": " other_tz "})
     page.fill("[name=query]", "Второе поле")
     page.fill("[name=width]", "100")
@@ -316,12 +347,12 @@ def check_admin(browser, client):
     assert page.input_value("[name=spec_field]") == "60"
     assert not page.locator("#mapping").count()
     assert not page.locator("[data-route] [name=order_field]").count()
+    assert not page.locator("[data-route] [name=manager]").count()
     for key, value in {
         "input_status": 1,
         "in_progress": 6,
         "success": 2,
         "designer": 3,
-        "manager": 4,
         "error": 5,
         "spec_field": 61,
         "trigger_field": 72,
@@ -344,6 +375,28 @@ def check_admin(browser, client):
     page.click("[data-job]")
     page.click("[data-action=priority]")
     page.wait_for_selector("#dialog-feedback:not([hidden])")
+    with client.app.state.database.transaction() as db:
+        waiting_id = route_lead(db, 1, 987654, {
+            "id": 987654,
+            "pipeline_id": 7,
+            "status_id": 1,
+            "custom_fields_values": [
+                {"field_id": 61, "values": [{"value": "{broken"}]},
+                {"field_id": 72, "values": [{"value": True}]},
+            ],
+        })
+    page.click("[data-close]")
+    page.locator("[data-state=waiting_spec]").get_by_text("1", exact=True).wait_for()
+    page.click("[data-state=waiting_spec]")
+    page.wait_for_selector("#filter [name=state] option[value=waiting_spec]:checked", state="attached")
+    assert page.locator("tbody tr").count() == 1
+    assert page.locator("tbody").get_by_text("Ожидает заполнения ТЗ", exact=True).is_visible()
+    page.click(f"[data-job='{waiting_id}']")
+    page.get_by_text("Примечание для менеджера · Ожидает", exact=True).wait_for()
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.get_by_role("button", name="Отменить ожидание").click()
+    page.wait_for_selector("#dialog-feedback:not([hidden])")
+    assert "Отменено" in page.locator("#detail").inner_text()
     assert not errors, errors
     page.close()
 

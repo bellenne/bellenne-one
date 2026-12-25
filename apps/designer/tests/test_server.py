@@ -28,7 +28,6 @@ ROUTE = {
     "input_status": 10,
     "success": 20,
     "designer": 30,
-    "manager": 40,
     "error": 50,
     "spec_field": 60,
 }
@@ -110,7 +109,7 @@ class DesignerFixture(unittest.TestCase):
         token = self.admin("POST", "/admin/workers", {"id": name, "mode": mode})["token"]
         return {"Authorization": "Bearer " + token}
 
-    def ingest(self, raw, lead=3, status=10, pipeline=2, event=None, *, settle=True):
+    def ingest(self, raw, lead=3, status=10, pipeline=2, event=None, *, settle=True, trigger=None):
         if isinstance(raw, dict):
             raw = json.dumps(raw)
         self.crm.return_value = {
@@ -119,6 +118,8 @@ class DesignerFixture(unittest.TestCase):
             "status_id": status,
             "custom_fields_values": [field(60, raw)],
         }
+        if trigger is not None:
+            self.crm.return_value["custom_fields_values"].append(field(71, trigger))
         data = {"account[id]": "1", "leads[status][0][id]": str(lead)}
         if event:
             data["leads[status][0][event_id]"] = event
@@ -202,7 +203,7 @@ class Designer(DesignerFixture):
                 db.execute("SELECT state FROM designer_jobs WHERE id=?", (j["job_id"],)).fetchone()[0],
                 "processing",
             )
-            self.assertEqual(db.execute("SELECT count(*) FROM designer_schema_versions").fetchone()[0], 10)
+            self.assertEqual(db.execute("SELECT count(*) FROM designer_schema_versions").fetchone()[0], 11)
             db.execute("UPDATE designer_schema_versions SET checksum='broken' WHERE version LIKE '002%'")
         with self.assertRaisesRegex(RuntimeError, "checksum"):
             restored.migrate()
@@ -277,17 +278,19 @@ class Designer(DesignerFixture):
         self.admin("PUT", "/admin/routes/1/5", ROUTE)
         self.assertIsNone(self.ingest(spec(), pipeline=5))
         other = dict(ROUTE, enabled=True, manager=44)
-        self.admin("PUT", "/admin/routes/1/5", other)
+        self.assertNotIn("manager", self.admin("PUT", "/admin/routes/1/5", other))
         j = self.detail(self.ingest("", pipeline=5))
-        self.assertEqual(j["outcome"], "empty")
+        self.assertEqual((j["state"], j["outcome"]), ("waiting_spec", None))
         self.assertEqual(j["order_number"], "3")
-        self.assertEqual(json.loads(j["delivery"][0]["payload"])["status_id"], 44)
+        self.assertEqual(j["delivery"][0]["operation"], "note_spec")
         for bad in ("broken", dict(spec(), layouts=[]), dict(spec(), version=999)):
-            j = self.detail(self.ingest(bad))
-            self.assertEqual(j["outcome"], "error")
-            self.assertEqual(json.loads(j["delivery"][0]["payload"])["status_id"], 50)
+            same = self.detail(self.ingest(bad, pipeline=5))
+            self.assertEqual(same["id"], j["id"])
+            self.assertEqual(len(same["delivery"]), 1)
+            self.assertEqual(same["messages"], [])
         revision = spec()
-        first = self.ingest(revision, event="same")
+        first = self.ingest(revision, pipeline=5, event="same")
+        self.assertEqual(first, j["id"])
         self.assertEqual(first, self.ingest(revision, event="same"))
         self.assertEqual(first, self.ingest(revision))
         revision["layouts"][0]["width"] = 120
@@ -295,7 +298,7 @@ class Designer(DesignerFixture):
         self.assertEqual(j["outcome"], "error")
         self.assertEqual(self.detail(first)["state"], "queued")
 
-    def test_empty_webhook_waits_for_spec_before_returning_to_manager(self):
+    def test_empty_webhook_short_delay_avoids_premature_alert(self):
         self.assertIsNone(self.ingest("", settle=False))
         self.assertFalse(self.admin("GET", "/admin/jobs"))
         self.now += 3
@@ -323,8 +326,95 @@ class Designer(DesignerFixture):
         self.now += 7
         consume_one(db, self.crm, lambda: self.now)
         job = self.detail(self.admin("GET", "/admin/inbox")[0]["job_id"])
-        self.assertEqual(job["outcome"], "empty")
-        self.assertIn("не вернула значение поля", job["report"])
+        self.assertEqual(job["state"], "waiting_spec")
+        self.assertIn("Пустое ТЗ", job["report"])
+        self.assertIn("spec_absent", [event["event"] for event in job["events"]])
+
+    def test_wait_persists_across_restart_and_only_checks_waiting_leads(self):
+        job = self.ingest("invalid", lead=5)
+        self.ingest(spec(), lead=7)
+        db = Database(self.temp.name)
+        self.addCleanup(db.engine.dispose)
+        db.migrate()
+        self.crm.reset_mock()
+        self.now += 59
+        self.assertFalse(consume_one(db, self.crm, lambda: self.now))
+        self.now += 1
+        self.crm.side_effect = TimeoutError()
+        self.assertTrue(consume_one(db, self.crm, lambda: self.now))
+        self.assertEqual(self.detail(job)["state"], "waiting_spec")
+        self.crm.side_effect = None
+        self.crm.return_value["id"] = 5
+        revision = spec(2)
+        self.crm.return_value["custom_fields_values"] = [field(60, json.dumps(revision))]
+        self.now += 60
+        self.assertTrue(consume_one(db, self.crm, lambda: self.now))
+        self.assertEqual([call.args for call in self.crm.call_args_list], [(1, 5), (1, 5)])
+        corrected = self.detail(job)
+        self.assertEqual(corrected["state"], "queued")
+        self.assertEqual(json.loads(corrected["raw_spec"]), revision)
+        self.assertEqual(len(corrected["items"]), 2)
+        self.now += 600
+        self.assertFalse(consume_one(db, self.crm, lambda: self.now))
+        self.assertEqual(self.ingest(revision, lead=5), job)
+        self.assertEqual(len(self.admin("GET", "/admin/jobs")), 2)
+
+    def test_wait_cancelled_even_if_a_valid_spec_arrives_with_the_change(self):
+        url = "/admin/routes/1/2"
+        self.admin("PUT", url, dict(ROUTE, enabled=True, trigger_field=71))
+        for lead, pipeline, status, checked in ((3, 2, 20, True), (4, 3, 10, True), (5, 2, 10, False)):
+            with self.subTest(lead=lead):
+                job = self.ingest("bad", lead=lead, trigger=True)
+                self.crm.return_value.update(
+                    pipeline_id=pipeline, status_id=status,
+                    custom_fields_values=[field(60, json.dumps(spec())), field(71, checked)],
+                )
+                self.now += 60
+                self.assertTrue(consume_one(self.db, self.crm, lambda: self.now))
+                self.assertEqual(self.detail(job)["state"], "cancelled")
+                self.assertEqual(self.admin("GET", "/admin/monitor")["messages"], [])
+                self.now += 60
+                self.assertFalse(consume_one(self.db, self.crm, lambda: self.now))
+        self.assertFalse(self.admin("GET", "/admin/jobs?state=queued"))
+
+    def test_poll_cannot_restart_a_wait_cancelled_while_loading_amo(self):
+        job = self.ingest("bad")
+        self.now += 60
+
+        def load(account, lead):
+            self.admin("POST", f"/admin/jobs/{job}/cancel")
+            return dict(self.crm.return_value, custom_fields_values=[field(60, json.dumps(spec()))])
+
+        self.assertTrue(consume_one(self.db, load, lambda: self.now))
+        self.assertEqual(self.detail(job)["state"], "cancelled")
+        self.assertEqual(len(self.admin("GET", "/admin/jobs")), 1)
+        self.now += 300
+        self.assertFalse(consume_one(self.db, self.crm, lambda: self.now))
+
+    def test_old_pending_return_is_rechecked_after_upgrade(self):
+        job = self.ingest(spec())
+        with self.db.transaction() as db:
+            db.execute("DELETE FROM designer_schema_versions WHERE version='011_waiting_spec'")
+            db.execute("UPDATE designer_pipeline_routes SET route=json_set(route,'$.manager',40)")
+            db.execute("DELETE FROM designer_job_items WHERE job_id=?", (job,))
+            db.execute(
+                """UPDATE designer_jobs SET state='finalizing',outcome='empty',request_id=NULL,
+                   raw_spec='',route=json_set(route,'$.manager',40) WHERE id=?""", (job,)
+            )
+            db.execute(
+                """INSERT INTO designer_outbox(job_id,operation,payload)
+                   VALUES(?,'move_status','{"outcome":"empty","status_id":40}')""", (job,)
+            )
+        self.db.migrate()
+        self.db.migrate()
+        self.assertEqual(self.detail(job)["state"], "cancelled")
+        self.assertEqual(self.detail(job)["delivery"][0]["state"], "cancelled")
+        self.assertNotIn("manager", self.admin("GET", "/admin/routes")[0])
+        self.assertTrue(consume_one(self.db, self.crm, lambda: self.now))
+        self.assertEqual(len(self.admin("GET", "/admin/jobs?state=queued")), 1)
+        with self.db.transaction(write=False) as db:
+            self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_trigger_is_a_separate_checkbox_and_optional_for_intake(self):
         catalog = (
@@ -556,7 +646,7 @@ class Designer(DesignerFixture):
 
     def test_in_progress_status_is_optional_distinct_and_in_catalog(self):
         url = "/admin/routes/1/2"
-        for duplicate in (10, 20, 30, 40, 50):
+        for duplicate in (10, 20, 30, 50):
             response = self.client.put(url, headers=ADMIN, json=dict(ROUTE, enabled=True, in_progress=duplicate))
             self.assertEqual(response.status_code, 422)
         catalog = ([{"id": 60}], [{"pipeline_id": 2, "id": v} for v in (10, 20, 30, 40, 50)])

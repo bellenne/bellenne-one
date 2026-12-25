@@ -20,6 +20,7 @@ from test_server import (
 from apps.designer.app import connections, delivery, notices
 from apps.designer.app.connections import disk_archive, send_message
 from apps.designer.app.db import Database
+from apps.designer.app.intake import consume_one
 from apps.designer.app.main import create_app
 
 
@@ -87,8 +88,6 @@ class Delivery(DesignerFixture):
             notices.monitor(db, self.now)
 
     def prepare(self, kind):
-        if kind in ("empty", "error"):
-            return self.ingest("" if kind == "empty" else "invalid")
         job = self.ingest(spec(2 if kind == "partial" else 1))
         w = self.worker()
         j = self.claim(w)
@@ -198,12 +197,23 @@ class Delivery(DesignerFixture):
             self.assertFalse(db.execute("SELECT * FROM designer_order_locks").fetchall())
 
     def test_empty_and_invalid_do_not_start(self):
-        self.admin("PUT", "/admin/routes/1/2", dict(ROUTE, enabled=True, in_progress=15))
-        for value, expected in (("", 40), ("invalid", 50)):
-            job = self.ingest(value)
-            self.drain()
-            self.assertEqual(self.crm.return_value["status_id"], expected)
-            self.assertEqual([d["operation"] for d in self.detail(job)["delivery"]], ["move_status"])
+        self.admin("PUT", "/admin/routes/1/2", dict(ROUTE, enabled=True, in_progress=15, trigger_field=71))
+        worker = self.worker()
+        for lead, value in ((3, ""), (4, "invalid")):
+            with self.subTest(value=value):
+                job = self.ingest(value, lead=lead, trigger=True)
+                self.drain()
+                self.assertEqual(self.client.post(API + "/jobs/claim", headers=worker).status_code, 204)
+                detail = self.detail(job)
+                self.assertEqual(detail["state"], "waiting_spec")
+                self.assertIsNone(detail["outcome"])
+                self.assertEqual([d["operation"] for d in detail["delivery"]], ["note_spec"])
+                self.assertEqual(self.crm.return_value["status_id"], 10)
+                self.assertEqual(
+                    self.crm.return_value["custom_fields_values"], [field(60, value), field(71, True)]
+                )
+        self.amo.update_lead.assert_not_called()
+        self.disk.assert_not_called()
 
     def test_rejected_start_uses_error_route(self):
         job, _ = self.reserve()
@@ -278,20 +288,32 @@ class Delivery(DesignerFixture):
         self.assertFalse(self.send())
         self.notify.assert_called_once()
 
-    def test_empty_manager_and_concurrent_dispatch(self):
-        job = self.prepare("empty")
+    def test_empty_spec_notifies_once_despite_concurrent_dispatch_and_duplicate_webhook(self):
+        job = self.ingest("", event="first")
         with ThreadPoolExecutor(4) as pool:
             list(pool.map(lambda _: self.step(), range(5)))
+        self.ingest("", event="duplicate")
+        self.drain()
         self.monitor()
-        self.assertEqual(self.actions, ["status"])
-        self.assertEqual(self.crm.return_value["status_id"], 40)
+        self.assertEqual(self.actions, ["note"])
+        self.assertEqual(self.crm.return_value["status_id"], 10)
         self.assertTrue(self.send())
-        self.assertEqual(self.notify.call_args.args[1], "technical")
-        self.assertIn("Пустое ТЗ", self.notify.call_args.args[2])
-        self.assertIn("поле 60", self.notify.call_args.args[2])
-        self.assertIn("возвращена менеджеру", self.detail(job)["report"])
+        _, channel, body = self.notify.call_args.args
+        self.assertEqual(channel, "technical")
+        self.assertIn("https://sample.amocrm.ru/leads/detail/3", body)
+        for text in (next(iter(self.notes)), body):
+            self.assertRegex(text.lower(), "пуст|заполн|отсутств")
+            self.assertIn("обновите страницу", text.lower())
+            self.assertIn("Сохранить ТЗ", text)
+        self.now += 60
+        self.assertTrue(consume_one(self.db, self.crm, lambda: self.now))
+        self.drain()
+        self.monitor()
         self.assertFalse(self.send())
-        self.assertEqual(self.detail(job)["state"], "finished")
+        self.amo.create_common_note.assert_called_once()
+        self.notify.assert_called_once()
+        self.assertEqual(len(self.admin("GET", "/admin/jobs")), 1)
+        self.assertEqual(self.detail(job)["state"], "waiting_spec")
 
     def trigger(self):
         self.admin("PUT", "/admin/routes/1/2", dict(ROUTE, enabled=True, trigger_field=71))
@@ -334,16 +356,8 @@ class Delivery(DesignerFixture):
             self.crm.return_value["custom_fields_values"][0], field(60, self.detail(job)["raw_spec"])
         )
 
-    def test_invalid_empty_and_valid_routes_reset_trigger(self):
+    def test_success_clears_trigger_together_with_spec(self):
         self.trigger()
-        for value, target in (("bad", 50), ("", 40)):
-            job = self.ingest(value)
-            self.crm.return_value["custom_fields_values"].append(field(71, True))
-            self.drain()
-            self.assertEqual(self.detail(job)["state"], "finished")
-            self.amo.update_lead.assert_called_with(
-                "3", {"status_id": target, "custom_fields_values": [field(71, False)]}
-            )
         job = self.prepare("success")
         self.drain()
         self.assertEqual(self.detail(job)["outcome"], "success")
@@ -355,14 +369,68 @@ class Delivery(DesignerFixture):
             },
         )
 
-    def test_new_spec_arriving_before_manager_move_is_queued(self):
-        job = self.prepare("empty")
+    def test_spec_corrected_before_note_queues_same_job_without_warning(self):
+        job = self.ingest("")
+        self.assertFalse(self.send())
         self.crm.return_value["custom_fields_values"] = [field(60, json.dumps(spec()))]
         self.drain()
-        self.assertEqual(self.detail(job)["state"], "cancelled")
-        self.assertEqual(self.admin("GET", "/admin/jobs")[0]["state"], "queued")
+        self.assertEqual(self.detail(job)["state"], "queued")
+        self.assertEqual(len(self.admin("GET", "/admin/jobs")), 1)
+        self.amo.create_common_note.assert_not_called()
         self.amo.update_lead.assert_not_called()
-        self.assertFalse(self.send())
+        self.send()
+        self.notify.assert_not_called()
+
+    def test_failed_mattermost_send_does_not_repeat_after_correction(self):
+        job = self.ingest("invalid")
+        self.drain()
+
+        def during_send(*args):
+            self.crm.return_value["custom_fields_values"] = [field(60, json.dumps(spec()))]
+            self.now += 60
+            consume_one(self.db, self.crm, lambda: self.now)
+            raise httpx.ConnectError("unavailable")
+
+        self.notify.side_effect = during_send
+        self.send()
+        self.assertEqual(self.detail(job)["state"], "queued")
+        self.now += 60
+        self.send()
+        self.notify.assert_called_once()
+        self.assertEqual(self.admin("GET", "/admin/monitor")["messages"], [])
+
+    def test_change_before_note_cancels_wait_without_warning(self):
+        self.trigger()
+        for lead, status, checked in ((3, 10, False), (4, 99, True)):
+            with self.subTest(status=status, checked=checked):
+                job = self.ingest("invalid", lead=lead, trigger=True)
+                self.crm.return_value["custom_fields_values"] = [field(60, "invalid"), field(71, checked)]
+                self.crm.return_value["status_id"] = status
+                self.drain()
+                self.assertEqual(self.detail(job)["state"], "cancelled")
+                self.send()
+        self.assertFalse(self.actions)
+        self.notify.assert_not_called()
+
+    def test_correction_without_webhook_suppresses_pending_message_and_starts_on_claim(self):
+        self.admin("PUT", "/admin/routes/1/2", dict(ROUTE, enabled=True, in_progress=15, trigger_field=71))
+        job = self.ingest("invalid", trigger=True)
+        self.drain()
+        self.assertEqual(self.actions, ["note"])
+        self.assertEqual(self.detail(job)["messages"][0]["state"], "pending")
+        self.crm.return_value["custom_fields_values"] = [field(60, json.dumps(spec())), field(71, True)]
+        self.now += 60
+        self.assertTrue(consume_one(self.db, self.crm, lambda: self.now))
+        self.assertEqual(self.detail(job)["state"], "queued")
+        self.send()
+        self.notify.assert_not_called()
+        self.amo.update_lead.assert_not_called()
+        worker = self.worker()
+        self.assertEqual(self.client.post(API + "/jobs/claim", headers=worker).status_code, 204)
+        self.drain()
+        self.assertEqual(self.claim(worker)["job_id"], job)
+        self.assertEqual(self.actions, ["note", "status"])
+        self.assertEqual(self.crm.return_value["status_id"], 15)
 
     def test_rejected_final_patch_retains_spec_when_error_status_succeeds(self):
         self.trigger()
@@ -381,16 +449,31 @@ class Delivery(DesignerFixture):
             self.crm.return_value["custom_fields_values"][0], field(60, self.detail(job)["raw_spec"])
         )
 
-    def test_invalid_is_technical_only(self):
-        job = self.prepare("error")
+    def test_invalid_spec_note_lost_response_reconciles_after_restart(self):
+        job = self.ingest("invalid")
+        self.lose = {"note"}
+        self.assertTrue(self.step())
+        self.assertEqual(self.actions, ["note"])
+        self.db = Database(self.temp.name)
+        self.addCleanup(self.db.engine.dispose)
+        self.db.migrate()
+        self.now += 10
         self.drain()
         self.monitor()
         self.monitor()
-        self.assertEqual(self.crm.return_value["status_id"], 50)
-        self.assertEqual(self.actions, ["status"])
-        self.assertEqual(self.detail(job)["raw_spec"], "invalid")
-        self.send()
-        self.assertEqual(self.notify.call_args.args[1], "technical")
+        self.assertEqual(self.crm.return_value["status_id"], 10)
+        self.assertEqual(self.actions, ["note"])
+        detail = self.detail(job)
+        self.assertEqual(detail["state"], "waiting_spec")
+        self.assertEqual(detail["raw_spec"], "invalid")
+        self.assertEqual(detail["delivery"][0]["state"], "done")
+        self.assertTrue(self.send())
+        _, channel, body = self.notify.call_args.args
+        self.assertEqual(channel, "technical")
+        for text in (next(iter(self.notes)), body):
+            self.assertRegex(text.lower(), "некоррект|прочитать|ошиб|неверн")
+            self.assertIn("обновите страницу", text.lower())
+            self.assertIn("Сохранить ТЗ", text)
         self.assertFalse(self.send())
 
     def test_no_clear_before_confirmed_note_and_changed_revision(self):

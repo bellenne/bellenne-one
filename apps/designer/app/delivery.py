@@ -50,11 +50,6 @@ class Superseded(Exception):
     pass
 
 
-class SpecArrived(Superseded):
-    def __init__(self, lead):
-        self.lead = lead
-
-
 def remaining(job, items, folder):
     good = [str(row["result_number"]) for row in items if row["result_number"]]
     header = f"Заказ {job['order_number']} · готово {len(good)}/{len(items)}"
@@ -98,8 +93,6 @@ def current(lead, job, route, operation, target, attempt, payload):
     retry_at_target = (
         operation in ("move_status", "start_status") and attempt > 1 and lead["status_id"] == target
     )
-    if job["outcome"] == "empty" and not cleared and lead["status_id"] == route["input_status"]:
-        raise SpecArrived(lead)
     # Older releases cleared the spec in a separate request before moving the lead.
     after_clear = operation == "move_status" and (
         payload.get("cleared")
@@ -111,9 +104,7 @@ def current(lead, job, route, operation, target, attempt, payload):
         if not cleared:
             raise Superseded
     elif raw != job["raw_spec"]:
-        if job["outcome"] == "empty" and cleared:
-            pass
-        elif job["request_id"] and isinstance(actual, str):
+        if job["request_id"] and isinstance(actual, str):
             try:
                 if Spec.model_validate_json(raw) != Spec.model_validate_json(job["raw_spec"]):
                     raise Superseded
@@ -146,7 +137,8 @@ def claim(database, now):
             """SELECT o.* FROM designer_outbox o JOIN designer_jobs j ON j.id=o.job_id
             WHERE j.mode='production' AND (
                 (o.operation='start_status' AND j.state='processing' AND j.expires_at IS NULL)
-                OR (o.operation!='start_status' AND j.state='finalizing')
+                OR (o.operation='note_spec' AND j.state='waiting_spec')
+                OR (o.operation NOT IN ('start_status','note_spec') AND j.state='finalizing')
             )
             AND (o.state='pending' OR (o.state IN ('running','unknown','retry_wait') AND o.retry_at<=?))
             ORDER BY o.id LIMIT 1""",
@@ -162,13 +154,40 @@ def claim(database, now):
         return dict(row, attempts=row["attempts"] + 1), dict(job)
 
 
+def note_spec(database, crm, row, job, text):
+    lead_id = str(job["lead_id"])
+    # A previous POST may have succeeded even if its acknowledgement was lost.
+    note = crm.find_common_note(lead_id, text) if row["attempts"] > 1 else None
+    lead = crm.get_lead(lead_id)
+    if lead.get("id") != job["lead_id"] or lead.get("account_id", job["account_id"]) != job["account_id"]:
+        raise ValueError("Integration lead mismatch")
+    with database.transaction() as db:
+        route_lead(db, job["account_id"], job["lead_id"], lead, waiting_id=job["id"])
+        # A correction or cancellation retires the note in the same transaction.
+        if not db.execute(
+            "SELECT 1 FROM designer_outbox WHERE id=? AND attempts=? AND state='running'",
+            (row["id"], row["attempts"]),
+        ).fetchone():
+            return None
+        # The independent Mattermost sender may run before this CRM operation.
+        # Release its notification only after confirming the lead still needs attention.
+        notices.enqueue(db, f"wait-spec-{job['id']}", "technical", text, job["id"])
+    if not note:
+        note = crm.create_common_note(lead_id, text)
+    if not note.get("id"):
+        raise RuntimeError("Missing note confirmation")
+    return {"note_id": note["id"]}
+
+
 def execute(database, row, job):
     operation = row["operation"]
     route = json.loads(job["route"])
     payload = json.loads(row["payload"])
-    target = payload["status_id"]
     lead_id = str(job["lead_id"])
     with connections.amo_client(job["account_id"], database) as crm:
+        if operation == "note_spec":
+            return note_spec(database, crm, row, job, payload["text"])
+        target = payload["status_id"]
 
         def reconciled():
             return current(
@@ -275,6 +294,8 @@ def advance(db, row, job, checkpoint, now):
     )
     log(db, job["id"], "delivered", operation=op)
     notices.resolve(db, f"job-{job['id']}", op, now)
+    if op == "note_spec":
+        return
     if op == "start_status":
         config = json.loads(job["config"])
         expires = now + config["lease_seconds"] + config.get("polling_seconds", 5)
@@ -298,8 +319,6 @@ def advance(db, row, job, checkpoint, now):
     if job["outcome"] in ("partial", "manual"):
         _, summary = manual_summary(db, job)
         notices.enqueue(db, f"handoff-{job['id']}", "work", summary, job["id"])
-    elif job["outcome"] == "empty":
-        notices.enqueue(db, f"empty-{job['id']}", "technical", notices.report(db, job["id"]), job["id"])
 
 
 def failed(db, row, job, now, permanent, disk_failure, reason):
@@ -312,7 +331,7 @@ def failed(db, row, job, now, permanent, disk_failure, reason):
         "UPDATE designer_outbox SET checkpoint=? WHERE id=?",
         (encode({"reason": reason, "incident_code": code}), row["id"]),
     )
-    if job["outcome"] != "error" and (permanent or (disk_failure and attempt > len(delays))):
+    if op != "note_spec" and job["outcome"] != "error" and (permanent or (disk_failure and attempt > len(delays))):
         db.execute("UPDATE designer_outbox SET state='failed',retry_at=NULL WHERE id=?", (row["id"],))
         db.execute("UPDATE designer_jobs SET outcome='error',state='finalizing' WHERE id=?", (job["id"],))
         if op == "start_status":
@@ -347,13 +366,9 @@ def deliver_one(database, clock=time.time):
     row, job = assignment
     result = None
     cancelled = permanent = disk_failure = False
-    new_lead = None
     reason = "Проверьте доступ к amoCRM и подключение в настройках."
     try:
         result = execute(database, row, job)
-    except SpecArrived as exc:
-        cancelled = True
-        new_lead = exc.lead
     except Superseded:
         cancelled = True
     except connections.ArchiveConflict:
@@ -388,8 +403,6 @@ def deliver_one(database, clock=time.time):
             )
             notices.resolve(db, f"job-{job['id']}", row["operation"], now)
             log(db, job["id"], "cancelled", reason="lead_changed")
-            if new_lead is not None:
-                route_lead(db, job["account_id"], job["lead_id"], new_lead)
         elif result is not None:
             advance(db, row, job, result, now)
         else:

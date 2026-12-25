@@ -5,6 +5,7 @@
     modal = $("dialog"),
     detail = $("#detail");
   const labels = {
+    waiting_spec: "Ожидает заполнения ТЗ",
     queued: "В очереди",
     processing: "Обработка",
     publishing: "Сохранение",
@@ -35,10 +36,12 @@
     publish_zip: "Публикация",
     note_link: "Примечание со ссылкой",
     note_remaining: "Оставшееся ТЗ",
+    note_spec: "Примечание для менеджера",
     clear_field: "Очистка поля",
     move_status: "Смена статуса",
   };
   const states = [
+    "waiting_spec",
     "queued",
     "processing",
     "publishing",
@@ -109,6 +112,7 @@
   function renderQueue(m) {
     const counts = [
       ["queued", "В очереди"],
+      ["waiting_spec", labels.waiting_spec],
       ["processing", "В обработке"],
       ["finalizing", "На доставке"],
       ["recovery", "Требуют сверки"],
@@ -138,11 +142,14 @@
     const action = (code, title) =>
       `<button data-action="${code}">${title}</button>`;
     const pub = j.publication[0];
+    const note = j.delivery.find((o) => o.operation === "note_spec");
     detail.innerHTML = `<p id="dialog-feedback" role="status" hidden></p>
  <div class="row"><h2>${escape(j.order_number)} · №${j.id}</h2>${label(j.mode)} · ${label(j.state)} · ${label(j.outcome)}</div>
  <p>${escape(j.report).replaceAll("\n", "<br>")}</p>
- ${j.stage ? `<p>Этап ${escape(j.stage)}</p>` : ""}
+ ${j.state === "waiting_spec" && note ? `<p>${label(note.operation)} · ${label(note.state)}</p>` : ""}
+ ${j.stage && j.stage !== j.state ? `<p>Этап ${label(j.stage)}</p>` : ""}
  <div class="row">${j.state === "queued" ? field("priority", "Приоритет", j.priority, "number") + action("priority", "Сохранить") + action("cancel", "Отменить") : ""}
+ ${j.state === "waiting_spec" ? action("cancel", "Отменить ожидание") : ""}
  ${j.state === "retry_wait" ? action("retry", "Повторить обработку") : ""}
  ${j.delivery.some((o) => o.state === "unknown") ? action("retry-delivery", "Повторить доставку") : ""}
  ${j.state === "recovery" && pub ? `<button data-action="approve-recovery" data-pub="${escape(pub.id)}">Подтвердить остановку писателя</button>` : ""}</div>`;
@@ -257,7 +264,6 @@
       in_progress: "В работе",
       success: "Успех",
       designer: "Дизайнер",
-      manager: "Менеджер",
       error: "Ошибка",
     };
     for (const [id, statuses] of groups) {
@@ -424,7 +430,7 @@
          i,
        ) => `<p>${escape(i.body)} · ${label(i.state)} · попыток ${i.attempts}</p>
  ${i.state === "unknown" ? `<button data-message="${i.id}/confirm">Сообщение найдено</button>` : ""}
- ${i.state !== "running" ? `<button data-message="${i.id}/retry">Повторить отправку</button>` : ""}`,
+ ${["unknown", "pending"].includes(i.state) ? `<button data-message="${i.id}/retry">Повторить отправку</button>` : ""}`,
      )
      .join("") || "<p>Ожидающих сообщений нет</p>"
  }</article>`;

@@ -86,25 +86,25 @@ class Route(Contract):
     in_progress: PositiveInt | None = None
     success: PositiveInt
     designer: PositiveInt
-    manager: PositiveInt
     error: PositiveInt
     spec_field: PositiveInt
     trigger_field: PositiveInt | None = None
 
     @model_validator(mode="before")
     @classmethod
-    def ignore_legacy_order_field(cls, data):
-        # Older clients may still send the former selector when saving a route.
-        if isinstance(data, dict) and "order_field" in data:
+    def ignore_legacy_selectors(cls, data):
+        # Older clients may still submit the retired selectors.
+        if isinstance(data, dict):
             data = data.copy()
-            del data["order_field"]
+            data.pop("order_field", None)
+            data.pop("manager", None)
         return data
 
     @model_validator(mode="after")
     def distinct(self):
         if self.trigger_field == self.spec_field:
             raise ValueError("Для флажка и ТЗ нужны разные поля")
-        statuses = [self.input_status, self.success, self.designer, self.manager, self.error]
+        statuses = [self.input_status, self.success, self.designer, self.error]
         if self.in_progress:
             statuses.append(self.in_progress)
         if len(set(statuses)) != len(statuses):

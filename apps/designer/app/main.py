@@ -52,6 +52,7 @@ from .intake import (
     catalog_matches,
     consume_one,
     create_job,
+    end_wait,
     log,
     read_lead,
     receive,
@@ -314,7 +315,7 @@ def create_app(root=None, *, fetch=None, clock=time.time, poll=True):
                 "messages": [
                     dict(r)
                     for r in db.execute(
-                        "SELECT * FROM designer_messages WHERE state!='done' ORDER BY id DESC LIMIT 100"
+                        "SELECT * FROM designer_messages WHERE state NOT IN ('done','cancelled') ORDER BY id DESC LIMIT 100"
                     )
                 ],
                 "incidents": [
@@ -346,7 +347,7 @@ def create_app(root=None, *, fetch=None, clock=time.time, poll=True):
             if not db.execute(
                 """UPDATE designer_outbox SET retry_at=0 WHERE job_id=? AND state='unknown'
                 AND EXISTS(SELECT 1 FROM designer_jobs WHERE id=? AND
-                    (state='finalizing' OR (state='processing' AND expires_at IS NULL)))""",
+                    (state IN ('finalizing','waiting_spec') OR (state='processing' AND expires_at IS NULL)))""",
                 (job_id, job_id),
             ).rowcount:
                 queue.conflict("No failed delivery")
@@ -462,6 +463,11 @@ def create_app(root=None, *, fetch=None, clock=time.time, poll=True):
     @admin.post("/admin/jobs/{job_id}/cancel")
     def cancel(job_id: int):
         with database.transaction() as db:
+            if db.execute(
+                "SELECT 1 FROM designer_jobs WHERE id=? AND state='waiting_spec'", (job_id,)
+            ).fetchone():
+                end_wait(db, job_id, int(clock()), cancel_reason="admin")
+                return {"state": "cancelled"}
             if not db.execute(
                 "UPDATE designer_jobs SET state='cancelled' WHERE id=? AND state='queued'", (job_id,)
             ).rowcount:

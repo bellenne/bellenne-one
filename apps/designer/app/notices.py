@@ -22,6 +22,7 @@ LABELS = {
     "publish_zip": "Ошибка публикации на Диске",
     "note_link": "Ошибка записи ссылки",
     "note_remaining": "Ошибка записи ТЗ",
+    "note_spec": "Ошибка записи примечания для менеджера",
     "clear_field": "Ошибка очистки ТЗ",
     "move_status": "Ошибка перевода сделки",
     "stalled": "Нет прогресса задания",
@@ -36,6 +37,7 @@ COMPLETED = {
     "publish_zip": "Получена публичная ссылка",
     "note_link": "Ссылка добавлена в amoCRM",
     "note_remaining": "Добавлено примечание для дизайнера",
+    "note_spec": "Добавлено примечание для менеджера",
     "clear_field": "ТЗ очищено",
     "move_status": "Статус сделки обновлён",
 }
@@ -71,6 +73,12 @@ def retry_time(timestamp):
 def report(db, job_id, *, channel=None):
     job = db.execute("SELECT * FROM designer_jobs WHERE id=?", (job_id,)).fetchone()
     lines = [f"Заказ {job['order_number']} · задание №{job_id}"]
+    if job["state"] == "waiting_spec":
+        lines.append("Ожидает заполнения ТЗ. Автоматическая проверка раз в минуту.")
+        if job["raw_spec"].strip():
+            lines.append("Некорректное ТЗ. Проверьте и сохраните его в виджете.")
+        else:
+            lines.append(f"Пустое ТЗ. Поле сделки {json.loads(job['route'])['spec_field']}.")
     if job["outcome"] == "empty":
         route = json.loads(job["route"])
         lines.append(f"Пустое ТЗ в amoCRM · поле {route['spec_field']} · воронка {route['pipeline_id']}.")
@@ -252,7 +260,7 @@ def send_one(database, clock=time.time):
             "UPDATE designer_messages SET state='unknown' WHERE state='running' AND retry_at<=?", (now,)
         )
         row = db.execute(
-            """SELECT m.*,j.lead_id,j.account_id,i.code AS incident_code FROM designer_messages m
+            """SELECT m.*,j.lead_id,j.account_id,j.state AS job_state,i.code AS incident_code FROM designer_messages m
             LEFT JOIN designer_jobs j ON j.id=m.job_id
             LEFT JOIN designer_incidents i ON i.id=m.incident_id
             WHERE m.state='pending' AND m.retry_at<=? AND (m.job_id IS NULL OR j.mode='production')
@@ -263,6 +271,10 @@ def send_one(database, clock=time.time):
         ).fetchone()
         if not row:
             return False
+        # A concurrent correction can finish while a previous send is in flight.
+        if row["event_key"] == f"wait-spec-{row['job_id']}" and row["job_state"] != "waiting_spec":
+            db.execute("UPDATE designer_messages SET state='cancelled' WHERE id=?", (row["id"],))
+            return True
         integration = connections.settings(db)
         # Re-evaluate the route for messages queued before an upgrade, only when claimed.
         channel = incident_channel(row["incident_code"]) if row["incident_code"] else row["channel"]
