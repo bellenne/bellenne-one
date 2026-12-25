@@ -1,0 +1,1 @@
+ALTER TABLE designer_inbox ADD COLUMN empty_checks INTEGER NOT NULL DEFAULT 0;

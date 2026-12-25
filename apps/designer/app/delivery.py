@@ -12,13 +12,13 @@ from apps.proof.app.yandex_disk import disk_path
 from . import connections, notices
 from .contracts import Spec
 from .db import encode
-from .intake import log
+from .intake import log, route_lead
 
 NEXT = {
     "upload_zip": "publish_zip",
     "publish_zip": "note_link",
-    "note_link": "clear_field",
-    "note_remaining": "clear_field",
+    "note_link": "move_status",
+    "note_remaining": "move_status",
     "clear_field": "move_status",
 }
 REASONS = {
@@ -48,6 +48,11 @@ class DiskUnavailable(Exception):
 
 class Superseded(Exception):
     pass
+
+
+class SpecArrived(Superseded):
+    def __init__(self, lead):
+        self.lead = lead
 
 
 def remaining(job, items, folder):
@@ -80,7 +85,7 @@ def remaining(job, items, folder):
     return "\n".join(lines), "\n".join(summary)
 
 
-def current(lead, job, route, operation, target, attempt, previously_cleared=False):
+def current(lead, job, route, operation, target, attempt, payload):
     if (
         lead.get("id") != job["lead_id"]
         or lead.get("account_id", job["account_id"]) != job["account_id"]
@@ -90,9 +95,18 @@ def current(lead, job, route, operation, target, attempt, previously_cleared=Fal
     actual = custom_field_value(lead, route["spec_field"])
     raw = actual if isinstance(actual, str) else "" if actual is None else encode(actual)
     cleared = not raw.strip()
-    after_clear = operation == "move_status" and (
-        previously_cleared or job["outcome"] in ("success", "partial", "manual")
+    retry_at_target = (
+        operation in ("move_status", "start_status") and attempt > 1 and lead["status_id"] == target
     )
+    if job["outcome"] == "empty" and not cleared and lead["status_id"] == route["input_status"]:
+        raise SpecArrived(lead)
+    # Older releases cleared the spec in a separate request before moving the lead.
+    after_clear = operation == "move_status" and (
+        payload.get("cleared")
+        or (job["outcome"] in ("success", "partial", "manual") and not payload.get("clear_spec"))
+    )
+    if retry_at_target and payload.get("clear_spec") and cleared:
+        after_clear = True
     if after_clear or (operation == "clear_field" and cleared and attempt > 1):
         if not cleared:
             raise Superseded
@@ -107,7 +121,16 @@ def current(lead, job, route, operation, target, attempt, previously_cleared=Fal
                 raise Superseded from exc
         else:
             raise Superseded
-    if operation in ("move_status", "start_status") and attempt > 1 and lead["status_id"] == target:
+    if retry_at_target:
+        trigger = route.get("trigger_field")
+        if (
+            operation == "move_status"
+            and trigger
+            and custom_field_value(lead, trigger) in (True, "1", "true")
+        ):
+            raise Superseded
+        if payload.get("clear_spec") and not cleared:
+            raise Superseded
         return True
     expected = route["input_status"]
     if operation != "start_status" and route.get("started"):
@@ -155,14 +178,30 @@ def execute(database, row, job):
                 operation,
                 target,
                 row["attempts"],
-                payload.get("cleared"),
+                payload,
             )
 
-        if reconciled():
-            return {"verified": True}
+        verified = reconciled()
         if operation in ("start_status", "move_status"):
-            crm.update_lead(lead_id, {"status_id": target})
-            return {"status_id": target}
+            update = {"status_id": target}
+            checkpoint = {"status_id": target}
+            fields = []
+            if operation == "move_status":
+                if payload.get("clear_spec"):
+                    fields.append({"field_id": route["spec_field"], "values": None})
+                    checkpoint["cleared"] = True
+                if route.get("trigger_field"):
+                    fields.append({"field_id": route["trigger_field"], "values": [{"value": False}]})
+                    checkpoint["trigger_reset"] = True
+            if fields:
+                update["custom_fields_values"] = fields
+            if verified:
+                checkpoint["verified"] = True
+            else:
+                crm.update_lead(lead_id, update)
+            return checkpoint
+        if verified:
+            return {"verified": True}
         if operation == "clear_field":
             crm.update_lead(
                 lead_id, {"custom_fields_values": [{"field_id": route["spec_field"], "values": None}]}
@@ -246,9 +285,12 @@ def advance(db, row, job, checkpoint, now):
         log(db, job["id"], "processing", worker=job["worker_id"])
         return
     if op in NEXT:
+        payload = json.loads(row["payload"])
+        if op in ("note_link", "note_remaining"):
+            payload["clear_spec"] = True
         db.execute(
             "INSERT INTO designer_outbox(job_id,operation,payload) VALUES(?,?,?)",
-            (job["id"], NEXT[op], row["payload"]),
+            (job["id"], NEXT[op], encode(payload)),
         )
         return
     db.execute("UPDATE designer_jobs SET state='finished' WHERE id=?", (job["id"],))
@@ -256,6 +298,8 @@ def advance(db, row, job, checkpoint, now):
     if job["outcome"] in ("partial", "manual"):
         _, summary = manual_summary(db, job)
         notices.enqueue(db, f"handoff-{job['id']}", "work", summary, job["id"])
+    elif job["outcome"] == "empty":
+        notices.enqueue(db, f"empty-{job['id']}", "technical", notices.report(db, job["id"]), job["id"])
 
 
 def failed(db, row, job, now, permanent, disk_failure, reason):
@@ -270,7 +314,9 @@ def failed(db, row, job, now, permanent, disk_failure, reason):
             db.execute("DELETE FROM designer_order_locks WHERE job_id=?", (job["id"],))
         error = {"outcome": "error", "status_id": json.loads(job["route"])["error"]}
         if op == "move_status":
-            error["cleared"] = job["outcome"] in ("success", "partial", "manual")
+            error["cleared"] = job["outcome"] in ("success", "partial", "manual") and not json.loads(
+                row["payload"]
+            ).get("clear_spec")
             db.execute(
                 "UPDATE designer_outbox SET state='pending',attempts=0,payload=? WHERE id=?",
                 (encode(error), row["id"]),
@@ -296,9 +342,13 @@ def deliver_one(database, clock=time.time):
     row, job = assignment
     result = None
     cancelled = permanent = disk_failure = False
+    new_lead = None
     reason = "Проверьте доступ к amoCRM и подключение в настройках."
     try:
         result = execute(database, row, job)
+    except SpecArrived as exc:
+        cancelled = True
+        new_lead = exc.lead
     except Superseded:
         cancelled = True
     except connections.ArchiveConflict:
@@ -330,6 +380,8 @@ def deliver_one(database, clock=time.time):
             )
             notices.resolve(db, f"job-{job['id']}", row["operation"], now)
             log(db, job["id"], "cancelled", reason="lead_changed")
+            if new_lead is not None:
+                route_lead(db, job["account_id"], job["lead_id"], new_lead)
         elif result is not None:
             advance(db, row, job, result, now)
         else:

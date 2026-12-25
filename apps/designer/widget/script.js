@@ -146,6 +146,29 @@ define(["jquery"], function ($) {
     };
   }
 
+  function readSpec(raw) {
+    const stored = raw.trim() ? JSON.parse(raw) : null;
+    if (stored) {
+      if (
+        stored.version !== 1 ||
+        !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(
+          stored.request_id,
+        ) ||
+        !Array.isArray(stored.layouts) ||
+        !stored.layouts.length
+      )
+        throw new Error("Проверьте сохранённое ТЗ.");
+      stored.layouts = stored.layouts.map((row) =>
+        layout({
+          ...blank(),
+          ...row,
+          crop_position: row.fit_all ? null : (row.crop_position ?? "auto"),
+        }),
+      );
+    }
+    return stored;
+  }
+
   return function DesignerWidget() {
     const self = this;
     let fieldLookup;
@@ -170,8 +193,6 @@ define(["jquery"], function ($) {
       id,
       pipeline,
       field,
-      original,
-      stored,
       pending,
       body,
       notice,
@@ -250,6 +271,7 @@ define(["jquery"], function ($) {
     }
     async function save() {
       const container = root;
+      if (container.inert) return;
       notice.textContent = "Сохранение…";
       try {
         container.inert = true;
@@ -262,32 +284,38 @@ define(["jquery"], function ($) {
           }),
         );
         if (!layouts.length) throw new Error("Добавьте макет.");
-        const same = (spec) =>
-          spec && JSON.stringify(spec.layouts) === JSON.stringify(layouts);
-        if (!same(pending))
-          pending = same(stored)
-            ? stored
-            : { version: 1, request_id: crypto.randomUUID(), layouts };
-        const raw = JSON.stringify(pending);
         const lead = await api("GET", id);
         if (
           root !== container ||
           leadId() !== id ||
+          String(lead.id) !== id ||
           lead.pipeline_id !== pipeline
         )
           throw new Error("Откройте сделку заново.");
-        if (value(lead) !== raw) {
-          if (value(lead) !== original)
-            throw new Error("ТЗ уже изменено. Откройте сделку заново.");
+        const current = value(lead);
+        const content = JSON.stringify(layouts);
+        // Reuse a revision only while it is still on the deal or a write is unconfirmed.
+        const saved = readSpec(current);
+        if (JSON.stringify(saved?.layouts) !== content) {
+          if (!pending || pending.base !== current || pending.content !== content) {
+            pending = {
+              base: current,
+              content,
+              raw: JSON.stringify({
+                version: 1,
+                request_id: crypto.randomUUID(),
+                layouts,
+              }),
+            };
+          }
           await api("PATCH", id, {
             custom_fields_values: [
-              { field_id: field, values: [{ value: raw }] },
+              { field_id: field, values: [{ value: pending.raw }] },
             ],
           });
         }
         if (root !== container) return;
-        original = raw;
-        stored = pending;
+        pending = null;
         notice.textContent =
           "ТЗ сохранено. Переведите сделку во входной статус.";
       } catch (error) {
@@ -311,27 +339,8 @@ define(["jquery"], function ($) {
         id = cardId;
         pipeline = lead.pipeline_id;
         field = fieldId;
-        original = value(lead);
-        stored = original.trim() ? JSON.parse(original) : null;
+        const stored = readSpec(value(lead));
         pending = null;
-        if (stored) {
-          if (
-            stored.version !== 1 ||
-            !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(
-              stored.request_id,
-            ) ||
-            !Array.isArray(stored.layouts) ||
-            !stored.layouts.length
-          )
-            throw new Error("Проверьте сохранённое ТЗ.");
-          stored.layouts = stored.layouts.map((row) =>
-            layout({
-              ...blank(),
-              ...row,
-              crop_position: row.fit_all ? null : (row.crop_position ?? "auto"),
-            }),
-          );
-        }
         rows = stored ? stored.layouts : [blank()];
         hidden = document
           .querySelector('[name="CFV[' + field + ']"]')

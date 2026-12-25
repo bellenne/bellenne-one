@@ -125,15 +125,24 @@ def catalog_matches(db, account, pipeline, route):
     if not row:
         return True
     catalog = json.loads(row[0])
-    fields = {field["id"] for field in catalog["fields"]}
+    fields = {field["id"]: field.get("type") for field in catalog["fields"]}
+    if route.get("trigger_field") and fields.get(route["trigger_field"]) != "checkbox":
+        return False
     statuses = {s["id"] for s in catalog["statuses"] if s["pipeline_id"] == pipeline}
     required = {route[key] for key in ("input_status", "success", "designer", "manager", "error")}
     if route.get("in_progress"):
         required.add(route["in_progress"])
-    return route["spec_field"] in fields and required <= statuses
+    return route["spec_field"] in fields and fields[route["spec_field"]] != "checkbox" and required <= statuses
 
 
-def route_lead(db, account, lead_id, lead):
+EMPTY_DELAYS = (3, 7)
+
+
+class RecheckEmpty(Exception):
+    """Wait for amoCRM to expose the saved field before returning the deal."""
+
+
+def route_lead(db, account, lead_id, lead, *, recheck_empty=False):
     record = db.execute(
         """SELECT route FROM designer_pipeline_routes WHERE account_id=?
                         AND pipeline_id=? AND enabled=1""",
@@ -146,24 +155,31 @@ def route_lead(db, account, lead_id, lead):
         return None
     field = custom_field_value(lead, route["spec_field"])
     raw = field if isinstance(field, str) else "" if field is None else encode(field)
-    # A webhook may arrive between our own field clear and the final status PATCH.
-    if (
-        not raw.strip()
-        and db.execute(
-            """SELECT 1 FROM designer_jobs j JOIN designer_outbox o ON j.id=o.job_id
-           WHERE j.account_id=? AND j.lead_id=? AND j.state='finalizing'
-           AND o.operation='clear_field' AND o.attempts>0""",
-            (account, lead_id),
-        ).fetchone()
-    ):
+    # A delayed webhook can observe our own cleanup before the status change.
+    if not raw.strip() and db.execute(
+        """SELECT 1 FROM designer_jobs WHERE account_id=? AND lead_id=?
+           AND mode='production' AND state='finalizing' AND outcome IN ('success','partial','manual')""",
+        (account, lead_id),
+    ).fetchone():
         return None
     spec, outcome, error = None, None, None
     if not catalog_matches(db, account, lead["pipeline_id"], route):
         outcome, error = "error", "invalid_route"
+        # A deleted or retyped checkbox must not block the error status or overwrite another field.
+        if route.get("trigger_field"):
+            row = db.execute("SELECT catalog FROM designer_catalogs WHERE account_id=?", (account,)).fetchone()
+            if not any(
+                f["id"] == route["trigger_field"] and f.get("type") == "checkbox"
+                for f in json.loads(row[0])["fields"]
+            ):
+                route.pop("trigger_field")
     elif field is not None and not isinstance(field, str):
         outcome, error = "error", "invalid_spec"
     elif not raw.strip():
+        if recheck_empty:
+            raise RecheckEmpty
         outcome = "empty"
+        error = "spec_absent" if field is None else "spec_blank"
     else:
         try:
             spec = Spec.model_validate_json(raw)
@@ -216,7 +232,24 @@ def consume_one(database, fetch, clock=time.time):
             current_event = row["event_pipeline"] in (None, lead["pipeline_id"]) and row[
                 "event_status"
             ] in (None, lead["status_id"])
-            job = route_lead(db, row["account_id"], row["lead_id"], lead) if current_event else None
+            job = None
+            if current_event:
+                try:
+                    job = route_lead(
+                        db,
+                        row["account_id"],
+                        row["lead_id"],
+                        lead,
+                        recheck_empty=row["empty_checks"] < len(EMPTY_DELAYS),
+                    )
+                except RecheckEmpty:
+                    delay = EMPTY_DELAYS[row["empty_checks"]]
+                    db.execute(
+                        """UPDATE designer_inbox SET state='pending',due=?,error=NULL,
+                        empty_checks=empty_checks+1 WHERE id=?""",
+                        (int(clock()) + delay, row["id"]),
+                    )
+                    return True
             db.execute(
                 "UPDATE designer_inbox SET state=?,job_id=?,error=NULL WHERE id=?",
                 ("routed" if job else "ignored", job, row["id"]),

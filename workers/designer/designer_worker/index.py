@@ -11,6 +11,7 @@ from PIL import Image, UnidentifiedImageError
 from .names import keys
 from .state import dump
 
+MIN_SOURCE_SIDE = 2000
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".psd"}
 
 

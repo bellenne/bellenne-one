@@ -68,6 +68,22 @@ def retry_time(timestamp):
 def report(db, job_id):
     job = db.execute("SELECT * FROM designer_jobs WHERE id=?", (job_id,)).fetchone()
     lines = [f"Заказ {job['order_number']} · задание №{job_id}"]
+    if job["outcome"] == "empty":
+        route = json.loads(job["route"])
+        lines.append(f"Пустое ТЗ в amoCRM · поле {route['spec_field']} · воронка {route['pipeline_id']}.")
+        check = db.execute(
+            "SELECT event FROM designer_job_logs WHERE job_id=? AND event IN ('spec_absent','spec_blank')",
+            (job_id,),
+        ).fetchone()
+        if check:
+            lines.append(
+                "При повторном чтении amoCRM не вернула значение поля."
+                if check[0] == "spec_absent" else "При повторном чтении в поле осталась пустая строка."
+            )
+        if job["state"] == "finished":
+            lines.append(
+                "Сделка возвращена менеджеру. Проверьте поле в настройках воронки, сохраните ТЗ и повторите запуск."
+            )
     if job["worker_id"]:
         lines.append(f"Воркер {job['worker_id']} · запуск {job['generation']}")
     total, ready = db.execute(
@@ -97,6 +113,12 @@ def report(db, job_id):
         op = row["operation"]
         if row["state"] == "done":
             lines.append(COMPLETED.get(op, op) + ".")
+            if op == "move_status":
+                checkpoint = json.loads(row["checkpoint"] or "{}")
+                if checkpoint.get("cleared"):
+                    lines.append("ТЗ очищено.")
+                if checkpoint.get("trigger_reset"):
+                    lines.append("Флажок запуска снят.")
         elif row["state"] in ("failed", "unknown"):
             reason = json.loads(row["checkpoint"] or "{}").get("reason", "")
             reasons.append(f"{LABELS.get(op, op)} · попытка {row['attempts']}. {reason}".strip())

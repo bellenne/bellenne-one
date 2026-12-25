@@ -24,6 +24,7 @@ def check_widget(browser, jquery):
     page.on("pageerror", lambda e: errors.append(str(e)))
     lead = {"id": 123, "pipeline_id": 7, "status_id": 10}
     patches = []
+    fail_patch = False
     fields = [{"id": 61, "code": "OTHER_TZ", "type": "textarea"}]
     creates = []
     creation_status = 200
@@ -61,6 +62,9 @@ def check_widget(browser, jquery):
             if req.method == "PATCH":
                 payload = req.post_data_json
                 patches.append(payload)
+                if fail_patch:
+                    route.fulfill(status=503, json={})
+                    return
                 lead.update(payload)
             route.fulfill(json=lead)
         else:
@@ -120,11 +124,40 @@ def check_widget(browser, jquery):
     page.locator("[data-remove]").last.click()
     changed = save()
     assert first["request_id"] != changed["request_id"]
+    revisions = {changed["request_id"]}
+    for index in range(10):
+        page.fill("[name=query]", f"Новый {index}")
+        updated = save()
+        assert updated["layouts"][0]["query"] == f"Новый {index}"
+        revisions.add(updated["request_id"])
+    assert len(revisions) == 11 and len(patches) == 12
+
+    # One clears an accepted revision. Resubmitting identical rows starts a fresh request.
     lead["custom_fields_values"] = []
-    page.fill("[name=query]", "Новый")
+    repeated = save()
+    assert repeated["request_id"] not in revisions
+    assert repeated["layouts"] == updated["layouts"]
+    assert save() == repeated and len(patches) == 13
+    lead["custom_fields_values"] = patches[0]["custom_fields_values"]
+    page.fill("[name=query]", "Замена")
+    assert save()["layouts"][0]["query"] == "Замена"
+    assert len(patches) == 14 and lead["status_id"] == 10
+
+    fail_patch = True
+    page.fill("[name=query]", "После сбоя")
     page.click("[data-save]")
-    page.get_by_text("ТЗ уже изменено", exact=False).wait_for()
-    assert len(patches) == 2 and lead["status_id"] == 10
+    page.get_by_text("Ошибка amoCRM.", exact=False).wait_for()
+    fail_patch = False
+    save()
+    assert patches[-1] == patches[-2]
+    written = len(patches)
+    page.evaluate("APP.data.current_card.id=124")
+    page.fill("[name=query]", "Другая сделка")
+    page.click("[data-save]")
+    page.get_by_text("Откройте сделку заново.", exact=True).wait_for()
+    assert len(patches) == written
+    page.evaluate("APP.data.current_card.id=123")
+    lead["custom_fields_values"] = []
     page.evaluate("widget.callbacks.destroy();openCard()")
     page.wait_for_selector("[name=query]")
     assert not page.input_value("[name=query]")
@@ -164,7 +197,7 @@ def check_widget(browser, jquery):
     creation_status = 502  # The field was created but the response failed.
     reopen({"storage_field_code": "NEW_TZ"})
     page.wait_for_selector("[name=query]")
-    assert len(creates) == 3 and len(patches) == 3
+    assert len(creates) == 3 and len(patches) == written + 1
     assert not errors, errors
     page.close()
 
@@ -287,6 +320,7 @@ def check_admin(browser, client):
         "manager": 4,
         "error": 5,
         "spec_field": 61,
+        "trigger_field": 72,
     }.items():
         page.select_option(f"select[name={key}]", str(value))
     page.check("[name=enabled]")
@@ -294,6 +328,9 @@ def check_admin(browser, client):
     page.locator("#feedback").get_by_text("Сохранено", exact=True).wait_for()
     assert page.input_value("[name=spec_field]") == "61"
     assert page.input_value("[name=in_progress]") == "6"
+    assert page.input_value("[name=trigger_field]") == "72"
+    assert page.locator("[name=trigger_field] option").count() == 2
+    assert not page.locator('[name=spec_field] option[value="72"]').count()
     page.click("[data-tab=trial]")
     page.fill("textarea", '[{"query":"Синтетика","width":30,"height":30}]')
     page.click("#trial button")
@@ -323,6 +360,7 @@ if __name__ == "__main__":
                     "fields": [
                         {"id": 60, "name": "ТЗ", "type": "textarea", "code": "BELLENNE_DESIGNER_DATA"},
                         {"id": 61, "name": "Прежнее ТЗ", "type": "textarea"},
+                        {"id": 72, "name": "Запуск", "type": "checkbox"},
                     ],
                     "statuses": [
                         {"id": i, "pipeline_id": 7, "pipeline_name": "Тест", "name": str(i), "sort": i}

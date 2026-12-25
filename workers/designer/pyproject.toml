@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bellenne-designer-worker"
-version = "0.6.1"
+version = "0.6.3"
 requires-python = ">=3.12"
 dependencies = [
   "pyvips==3.2.0", "pyvips-binary==8.18.8", "numpy==2.5.5", "opencv-python-headless==5.1.0.95",

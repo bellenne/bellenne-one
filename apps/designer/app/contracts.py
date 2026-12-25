@@ -89,6 +89,7 @@ class Route(Contract):
     manager: PositiveInt
     error: PositiveInt
     spec_field: PositiveInt
+    trigger_field: PositiveInt | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -101,6 +102,8 @@ class Route(Contract):
 
     @model_validator(mode="after")
     def distinct(self):
+        if self.trigger_field == self.spec_field:
+            raise ValueError("Для флажка и ТЗ нужны разные поля")
         statuses = [self.input_status, self.success, self.designer, self.manager, self.error]
         if self.in_progress:
             statuses.append(self.in_progress)

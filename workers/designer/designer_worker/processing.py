@@ -11,19 +11,17 @@ from . import publication
 from .composition import Refused, geometry
 from .index import Interrupted
 from .render import prepare
-from .search import available, fit, search
+from .search import available, fit, search, suitability
 
 
 def render_row(state, root, work, item, config):
-    def suitable(w, h):
-        try:
-            geometry(w, h, item, config)
-        except Refused:
-            return False
-        return True
-
     result = search(
-        state, item["query"], item["width"], item["height"], verify_root=root, suitable=suitable
+        state,
+        item["query"],
+        item["width"],
+        item["height"],
+        verify_root=root,
+        suitable=suitability(item, config),
     )
     result["position"] = item["position"]
     if result["reason"]:

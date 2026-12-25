@@ -110,7 +110,7 @@ class DesignerFixture(unittest.TestCase):
         token = self.admin("POST", "/admin/workers", {"id": name, "mode": mode})["token"]
         return {"Authorization": "Bearer " + token}
 
-    def ingest(self, raw, lead=3, status=10, pipeline=2, event=None):
+    def ingest(self, raw, lead=3, status=10, pipeline=2, event=None, *, settle=True):
         if isinstance(raw, dict):
             raw = json.dumps(raw)
         self.crm.return_value = {
@@ -125,6 +125,12 @@ class DesignerFixture(unittest.TestCase):
         r = self.client.post("/webhooks/amocrm/synthetic", data=data)
         self.assertEqual(r.status_code, 202, r.text)
         consume_one(self.db, self.crm, lambda: self.now)
+        if settle and isinstance(raw, str) and not raw.strip():
+            for delay in (3, 7):
+                if self.admin("GET", "/admin/inbox")[0]["state"] != "pending":
+                    break
+                self.now += delay
+                consume_one(self.db, self.crm, lambda: self.now)
         return self.admin("GET", "/admin/inbox")[0]["job_id"]
 
     def claim(self, w):
@@ -187,6 +193,7 @@ class Designer(DesignerFixture):
                 "designer_incidents",
             ):
                 db.execute("DROP TABLE " + table)
+            db.execute("ALTER TABLE designer_inbox DROP COLUMN empty_checks")
             db.execute("DELETE FROM designer_schema_versions WHERE version>='003'")
         restored.migrate()
         restored.migrate()
@@ -195,7 +202,7 @@ class Designer(DesignerFixture):
                 db.execute("SELECT state FROM designer_jobs WHERE id=?", (j["job_id"],)).fetchone()[0],
                 "processing",
             )
-            self.assertEqual(db.execute("SELECT count(*) FROM designer_schema_versions").fetchone()[0], 8)
+            self.assertEqual(db.execute("SELECT count(*) FROM designer_schema_versions").fetchone()[0], 9)
             db.execute("UPDATE designer_schema_versions SET checksum='broken' WHERE version LIKE '002%'")
         with self.assertRaisesRegex(RuntimeError, "checksum"):
             restored.migrate()
@@ -246,6 +253,55 @@ class Designer(DesignerFixture):
         j = self.detail(self.ingest(revision))
         self.assertEqual(j["outcome"], "error")
         self.assertEqual(self.detail(first)["state"], "queued")
+
+    def test_empty_webhook_waits_for_spec_before_returning_to_manager(self):
+        self.assertIsNone(self.ingest("", settle=False))
+        self.assertFalse(self.admin("GET", "/admin/jobs"))
+        self.now += 3
+        self.assertTrue(consume_one(self.db, self.crm, lambda: self.now))
+        self.assertFalse(self.admin("GET", "/admin/jobs"))
+        self.crm.return_value["custom_fields_values"] = [field(60, json.dumps(spec()))]
+        self.now += 7
+        self.assertTrue(consume_one(self.db, self.crm, lambda: self.now))
+        job = self.detail(self.admin("GET", "/admin/inbox")[0]["job_id"])
+        self.assertEqual(job["state"], "queued")
+        self.assertEqual(job["delivery"] + job["messages"], [])
+
+    def test_empty_checks_survive_restart_and_transport_failure(self):
+        self.assertIsNone(self.ingest(None, settle=False))
+        self.now += 3
+        self.crm.side_effect = TimeoutError()
+        consume_one(self.db, self.crm, lambda: self.now)
+        self.crm.side_effect = None
+        self.now += 20
+        db = Database(self.temp.name)
+        self.addCleanup(db.engine.dispose)
+        db.migrate()
+        consume_one(db, self.crm, lambda: self.now)
+        self.assertFalse(self.admin("GET", "/admin/jobs"))
+        self.now += 7
+        consume_one(db, self.crm, lambda: self.now)
+        job = self.detail(self.admin("GET", "/admin/inbox")[0]["job_id"])
+        self.assertEqual(job["outcome"], "empty")
+        self.assertIn("не вернула значение поля", job["report"])
+
+    def test_trigger_is_a_separate_checkbox_and_optional_for_intake(self):
+        catalog = (
+            [{"id": 60, "type": "textarea"}, {"id": 71, "type": "checkbox"}, {"id": 72, "type": "text"}],
+            [{"pipeline_id": 2, "id": v} for v in (10, 20, 30, 40, 50)],
+        )
+        with patch("apps.designer.app.connections.amo_client") as factory:
+            factory.return_value.__enter__.return_value.load_catalog.return_value = catalog
+            self.admin("POST", "/admin/catalog/1/sync")
+        for bad in (60, 72, 999):
+            result = self.client.put(
+                "/admin/routes/1/2", json=dict(ROUTE, enabled=True, trigger_field=bad), headers=ADMIN
+            )
+            self.assertEqual(result.status_code, 422)
+        self.admin("PUT", "/admin/routes/1/2", dict(ROUTE, enabled=True, trigger_field=71))
+        job = self.detail(self.ingest(spec()))
+        self.assertEqual(job["state"], "queued")
+        self.assertEqual(json.loads(job["route"])["trigger_field"], 71)
 
     def test_lead_id_is_order_without_custom_order_field(self):
         route = self.admin("PUT", "/admin/routes/1/2", dict(ROUTE, enabled=True, order_field=70))

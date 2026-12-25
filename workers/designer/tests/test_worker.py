@@ -37,7 +37,7 @@ def date(day, hour=3):
     return datetime(2026, 12, day, hour, tzinfo=ZONE).timestamp()
 
 
-def picture(root, name, size=(32, 24)):
+def picture(root, name, size=(2000, 300)):
     file = root / name
     file.parent.mkdir(parents=True, exist_ok=True)
     Image.new("RGB", size, "blue").save(file)
@@ -78,19 +78,84 @@ class IndexTests(Base):
         self.assertEqual(search(self.state, "BR-PR-04 Луна")["reason"], "source_conflict")
         self.assertEqual(search(self.state, "cjcys")["method"], "keyboard")
 
+    def test_exact_name_does_not_hide_sizes_of_same_design(self):
+        from designer_worker.composition import pixels
+        from designer_worker.search import suitability
+
+        for name in ("AB-10.jpg", "AB-10 Лес_200х250.jpg", "AB-10 Лес_240x300.jpg", "AB-100.jpg"):
+            picture(self.root, name)
+        refresh(self.state, self.root, self.stop)
+        sizes = [(615, 226), (200, 250), (240, 300), (200, 250)]
+        with self.state.open(True) as db:
+            for name, (width, height) in zip(
+                ("AB-10.jpg", "AB-10 Лес_200х250.jpg", "AB-10 Лес_240x300.jpg", "AB-100.jpg"),
+                sizes,
+                strict=True,
+            ):
+                db.execute(
+                    "UPDATE files SET width=?,height=? WHERE relative=?",
+                    (pixels(width), pixels(height), name),
+                )
+        limits = {"max_height_increase_cm": 110, "max_height_increase_percent": 30}
+        for width, height, expected in [(200, 250, "AB-10 Лес_200х250.jpg"), (615, 226, "AB-10.jpg")]:
+            item = {"width": width, "height": height}
+            result = search(self.state, "AB-10", width, height, suitable=suitability(item, limits))
+            self.assertIsNone(result["reason"])
+            self.assertEqual(result["candidates"][0]["path"], expected)
+            self.assertEqual(len(result["candidates"]), 3)
+        self.assertEqual(
+            search(self.state, "AB-10 Лес", 200, 250)["candidates"][0]["path"], "AB-10 Лес_200х250.jpg"
+        )
+
+    def test_named_variants_and_distinct_designs(self):
+        picture(self.root, "Лес.jpg", (4000, 1500))
+        picture(self.root, "Лес_200x250.png", (2000, 2500))
+        picture(self.root, "AB-11 Горы.jpg")
+        picture(self.root, "AB-11 Берег.jpg")
+        refresh(self.state, self.root, self.stop)
+        result = search(self.state, "Лес", 200, 250)
+        self.assertEqual(result["candidates"][0]["path"], "Лес_200x250.png")
+        self.assertEqual(search(self.state, "AB-11", 200, 250)["reason"], "source_ambiguous")
+
     def test_ratio_tie_unreadable_and_alias(self):
-        picture(self.root, "one/AB-10_Акварель.png", (20, 40))
-        picture(self.root, "two/AB-10_Акварель.jpg", (40, 20))
+        picture(self.root, "one/AB-10_Акварель.png", (1000, 2000))
+        picture(self.root, "two/AB-10_Акварель.jpg", (2000, 1000))
         (self.root / "Брак.psd").write_bytes(b"broken")
         refresh(self.state, self.root, self.stop)
-        self.assertEqual(search(self.state, "AB-10", 100, 200)["candidates"][0]["width"], 20)
-        self.assertEqual(search(self.state, "AB-10", 200, 100)["candidates"][0]["width"], 40)
+        self.assertEqual(search(self.state, "AB-10", 100, 200)["candidates"][0]["width"], 1000)
+        self.assertEqual(search(self.state, "AB-10", 200, 100)["candidates"][0]["width"], 2000)
         self.assertEqual(search(self.state, "AB-10", 50, 50)["reason"], "source_ambiguous")
         self.assertEqual(search(self.state, "Брак")["reason"], "source_corrupt")
         typo = search(self.state, "Акварел")
         self.assertEqual((typo["method"], typo["reason"]), ("fuzzy", "source_ambiguous"))
         confirm(self.state, "Акварел", typo["candidates"][0]["path"])
         self.assertEqual(search(self.state, "Акварел")["method"], "alias")
+
+    def test_preview_in_existing_index_does_not_shadow_the_original(self):
+        preview = picture(self.root, "AB-10.jpg", (1999, 1999))
+        picture(self.root, "prints/AB-10 Лес.png", (700, 2000))
+        picture(self.root, "small/Закат.png", (1000, 600))
+        index = refresh(self.state, self.root, self.stop)
+        with self.state.open(True) as db:
+            db.execute("INSERT INTO aliases VALUES(?,?,?,?)", (str(self.root), "zzz", preview.name, 1))
+        state = State(self.state.path)
+        with patch("designer_worker.index.walk", side_effect=AssertionError("Unexpected scan")):
+            result = search(state, "AB-10", verify_root=self.root)
+            self.assertEqual((result["method"], result["reason"]), ("sku", None))
+            self.assertEqual([r["path"] for r in result["candidates"]], ["prints/AB-10 Лес.png"])
+            for query in ("Закат", "Зака", "zzz"):
+                self.assertEqual(search(state, query)["candidates"], [])
+            with self.assertRaises(ValueError):
+                confirm(state, "zzz", preview.name)
+        self.assertEqual(state.get("index"), index)
+
+    def test_direct_match_filters_long_edge_without_scan(self):
+        refresh(self.state, self.root, self.stop)
+        picture(self.root, "AB-10.jpg", (1999, 600))
+        self.assertEqual(search(self.state, "AB-10", verify_root=self.root)["reason"], "source_missing")
+        picture(self.root, "AB-10.png", (2000, 600))
+        result = search(self.state, "AB-10", verify_root=self.root)
+        self.assertEqual([r["path"] for r in result["candidates"]], ["AB-10.png"])
 
     def test_read_only_and_incremental(self):
         img = picture(self.root, "nested/Лес.jpeg")

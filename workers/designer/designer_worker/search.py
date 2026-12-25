@@ -4,7 +4,8 @@ from pathlib import PureWindowsPath
 
 from rapidfuzz import fuzz, process
 
-from .index import EXTENSIONS, dimensions, linked
+from .composition import Refused, geometry, pixels
+from .index import EXTENSIONS, MIN_SOURCE_SIDE, dimensions, linked
 from .names import SWAP, keys
 
 
@@ -12,7 +13,8 @@ def confirm(state, query, relative):
     with state.open(True) as db:
         index = json.loads(db.execute("SELECT value FROM settings WHERE key='index'").fetchone()[0])
         if not db.execute(
-            "SELECT 1 FROM files WHERE generation=? AND relative=?", (index["generation"], relative)
+            "SELECT 1 FROM files WHERE generation=? AND relative=? AND max(width,height)>=?",
+            (index["generation"], relative, MIN_SOURCE_SIDE),
         ).fetchone():
             raise ValueError("Source no longer indexed")
         db.execute(
@@ -22,8 +24,23 @@ def confirm(state, query, relative):
 
 
 def fit(w, h, width, height):
-    aspect = min((w * height) / (h * width), (h * width) / (w * height)) if w and h else 0
-    return aspect, w * h
+    if not w or not h:
+        return 0, False, 0
+    # Cover keeps this fraction of the source. Stretch incurs the same aspect mismatch.
+    sx, sy = max(1, pixels(width)) / w, max(1, pixels(height)) / h
+    retained = min(sx, sy) / max(sx, sy)
+    return retained, max(sx, sy) <= 1, -max(sx, sy, 1 / sx, 1 / sy)
+
+
+def suitability(item, config):
+    def suitable(w, h):
+        try:
+            geometry(w, h, item, config)
+        except Refused:
+            return False
+        return True
+
+    return suitable
 
 
 def ranked(rows, method, width, height, *, reason=None, scores=None, suitable=None):
@@ -42,9 +59,10 @@ def ranked(rows, method, width, height, *, reason=None, scores=None, suitable=No
     elif not ordered[0]["width"]:
         reason = reason or "source_corrupt"
     elif len(ordered) > 1 and not reason:
-        identities = {(r["sku"], r["title"]) for r in ordered}
-        # Different designs or indistinguishable alternatives need a human decision.
-        if len(identities) != 1 or rank(ordered[0]) == rank(ordered[1]):
+        skus = {r["sku"] for r in ordered}
+        titles = {r["title"] for r in ordered if r["title"]}
+        # An SKU-only filename and a single named design can be variants.
+        if len(skus) > 1 or len(titles) > 1 or rank(ordered[0]) == rank(ordered[1]):
             reason = "source_ambiguous"
     return {"method": method, "reason": reason, "candidates": candidates}
 
@@ -70,6 +88,8 @@ def probe_root(root, query, width, height, suitable):
                 continue
             w, h = dimensions(candidate)
         except FileNotFoundError:
+            continue
+        if 0 < max(w, h) < MIN_SOURCE_SIDE:
             continue
         rows.append({"relative": candidate.name, "width": w, "height": h, "sku": "", "title": name})
     root.stat()
@@ -128,17 +148,17 @@ def lookup(state, query, width, height, *, suitable=None):
         def find(column, value):
             if not value:
                 return []
+            # Filter before exact-name precedence. Keep 0 × 0 for corrupt-file diagnostics.
             return db.execute(
-                f"SELECT * FROM files WHERE generation=? AND {column}=? ORDER BY relative",
-                (generation, value),
+                f"""SELECT * FROM files WHERE generation=? AND {column}=?
+                AND (max(width,height)>=? OR (width=0 AND height=0)) ORDER BY relative""",
+                (generation, value, MIN_SOURCE_SIDE),
             ).fetchall()
 
         stem, sku, title = keys(query)
         if not stem:
             return ranked([], "none", width, height)
-        exact = find("stem", stem)
-        if exact:
-            return ranked(exact, "exact", width, height, suitable=suitable)
+        # A bare filename must not hide other sizes of the same article.
         if sku:
             rows = find("sku", sku)
             # Never repair or fuzzy-match a number, including a prefix of a longer SKU.
@@ -154,18 +174,17 @@ def lookup(state, query, width, height, *, suitable=None):
                         reason="source_conflict" if possible else "source_missing",
                     )
                 rows = matching
-            return ranked(rows, "sku", width, height, suitable=suitable)
-        rows = find("title", title)
+            method = "exact" if rows and all(r["stem"] == stem for r in rows) else "sku"
+            return ranked(rows, method, width, height, suitable=suitable)
+        rows = find("title", title) if title else find("stem", stem)
         if rows:
-            return ranked(rows, "title", width, height, suitable=suitable)
+            method = "exact" if all(r["stem"] == stem for r in rows) else "title"
+            return ranked(rows, method, width, height, suitable=suitable)
         swapped = keys(query.casefold().translate(SWAP))
-        rows = find("stem", swapped[0])
         if swapped[1]:
-            rows = rows or [
-                r for r in find("sku", swapped[1]) if not swapped[2] or r["title"] == swapped[2]
-            ]
+            rows = [r for r in find("sku", swapped[1]) if not swapped[2] or r["title"] == swapped[2]]
         else:
-            rows = rows or find("title", swapped[2])
+            rows = find("title", swapped[2]) or find("stem", swapped[0])
         if rows:
             return ranked(rows, "keyboard", width, height, suitable=suitable)
         alias = db.execute(
@@ -178,7 +197,8 @@ def lookup(state, query, width, height, *, suitable=None):
         choices = {
             row[0]: row[1]
             for row in db.execute(
-                "SELECT relative,title FROM files WHERE generation=? AND title<>''", (generation,)
+                "SELECT relative,title FROM files WHERE generation=? AND title<>'' AND max(width,height)>=?",
+                (generation, MIN_SOURCE_SIDE),
             )
         }
         # Fuzzy is diagnostic only until calibrated on labelled production examples.

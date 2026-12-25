@@ -28,7 +28,7 @@ class Orders(OneFixture):
         self.output = self.folder / "never_written"
         self.output.mkdir()
         self.order = self.output / "Декабрь 2026" / "Test-1"
-        self.source = picture(self.root, "test/AB-10 Лес.png", (450, 300))
+        self.source = picture(self.root, "test/AB-10 Лес.png", (3150, 2100))
         self.enterContext(
             patch("httpx.HTTPTransport.handle_request", side_effect=AssertionError("External HTTP"))
         )
@@ -96,28 +96,52 @@ class Orders(OneFixture):
         self.assertEqual(search(self.state, "Рассве")["method"], "alias")
         self.assertEqual(self.state.commands("done"), [])
 
+    def test_restart_uses_existing_source_dimensions_without_scanning(self):
+        picture(self.root, "AB-10.jpg", (1000, 1000))
+        self.worker.tick()
+        index = self.state.get("index")
+        self.assertEqual(index["count"], 3)
+        job = self.enqueue(GOOD)
+        with patch("designer_worker.engine.refresh", side_effect=AssertionError("Unexpected reindex")):
+            self.restart().tick()
+        self.assertEqual(self.detail(job)["outcome"], "success")
+        self.assertEqual(self.state.get("index"), index)
+        candidates = self.state.get("results")[0]["candidates"]
+        self.assertEqual([row["path"] for row in candidates], ["test/AB-10 Лес.png"])
+
+    def test_render_uses_portrait_variant_instead_of_exact_landscape_name(self):
+        picture(self.root, "AB-25.jpg", (6150, 2260))
+        picture(self.root, "AB-25_200х250.png", (2000, 2500))
+        job = self.enqueue({"query": "AB-25", "width": 20, "height": 25})
+        self.worker.tick()
+        self.assertEqual(self.detail(job)["outcome"], "success")
+        result = self.state.get("results")[0]
+        self.assertEqual(result["candidates"][0]["path"], "AB-25_200х250.png")
+        self.assertEqual(result["metrics"]["source_width"], 2000)
+        self.assertEqual(result["metrics"]["source_height"], 2500)
+
     def test_prefer_suitable_variant_and_test_isolation(self):
-        picture(self.root, "other/AB-10 Лес.png", (50, 50))
-        job = self.enqueue(GOOD | {"panel_markup": True, "panel_width": 4})
+        picture(self.root, "other/AB-10 Лес.png", (2000, 2000))
+        job = self.enqueue(GOOD | {"width": 95, "height": 95, "panel_markup": True, "panel_width": 40})
         self.worker.tick()
         result = self.detail(job)
         self.assertEqual((result["state"], result["outcome"]), ("finished", "success"))
         self.assertEqual(result["delivery"] + result["artifacts"], [])
-        self.assertEqual(self.state.get("results")[0]["candidates"][0]["width"], 450)
+        self.assertEqual(self.state.get("results")[0]["candidates"][0]["width"], 3150)
         self.assertEqual(len(list((self.order / "1/Превью").glob("*.jpg"))), 3)
-        self.assertTrue((self.order / "1/Исходник/Макет 1 10 х 10.tiff").is_file())
+        self.assertTrue((self.order / "1/Исходник/Макет 1 95 х 95.tiff").is_file())
         self.assertFalse(any(self.folder.rglob("*.zip")))
         self.assertIsNone(self.state.pending())
 
     def test_bad_pixels_fallback_to_same_design_and_default_panel(self):
-        broken = picture(self.root, "second/AB-10 Лес.jpg", (600, 600))
+        broken = picture(self.root, "second/AB-10 Лес.jpg", (2000, 2000))
         broken.write_bytes(broken.read_bytes()[:1200])
         job = self.enqueue(GOOD | {"panel_markup": True})
         self.worker.tick()
         detail = self.detail(job)
         self.assertEqual(detail["outcome"], "success")
         self.assertEqual(json.loads(detail["items"][0]["layout"])["panel_width"], 100)
-        self.assertEqual(self.state.get("results")[0]["candidates"][0]["width"], 450)
+        self.assertEqual(self.state.get("results")[0]["candidates"][0]["width"], 3150)
 
     def test_exclusive_windows_order_lock(self):
         self.order.parent.mkdir()

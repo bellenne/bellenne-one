@@ -233,10 +233,12 @@
       if (!groups.has(status.pipeline_id)) groups.set(status.pipeline_id, []);
       groups.get(status.pipeline_id).push(status);
     }
-    const specFields = (catalog.fields || []).map((field) => ({
+    const fields = (catalog.fields || []).map((field) => ({
       ...field,
       name: field.code ? field.name + " · " + field.code : field.name,
     }));
+    const specFields = fields.filter((field) => field.type !== "checkbox");
+    const triggers = fields.filter((field) => field.type === "checkbox");
     const defaultFields = specFields.filter(
       (field) => field.code === "BELLENNE_DESIGNER_DATA",
     );
@@ -267,7 +269,8 @@
         key,
         text,
         list,
-      ) => `<label>${text}<select ${key === "in_progress" ? "" : "required"} name="${key}"><option value="">${key === "in_progress" ? "Без перевода" : "Выберите…"}</option>
+        empty = key === "in_progress" ? "Без перевода" : "",
+      ) => `<label>${text}<select ${empty ? "" : "required"} name="${key}"><option value="">${empty || "Выберите…"}</option>
  ${list.map((s) => option(s.id, s.name, route[key])).join("")}</select></label>`;
       view.insertAdjacentHTML(
         "beforeend",
@@ -277,7 +280,8 @@
  <div class="grid">${Object.entries(keys)
    .map(([k, t]) => select(k, t, statuses))
    .join("")}
- ${select("spec_field", "Служебное поле ТЗ", specFields)}</div>
+ ${select("spec_field", "Служебное поле ТЗ", specFields)}
+ ${select("trigger_field", "Флажок запуска · снять при завершении", triggers, "Не снимать")}</div>
  <button class="primary">Сохранить маршрут</button></form></article>`,
       );
     }

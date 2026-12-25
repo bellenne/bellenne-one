@@ -45,7 +45,12 @@ class Delivery(DesignerFixture):
 
         def update(lead, data):
             if "status_id" in data:
-                self.crm.return_value.update(data)
+                current = self.crm.return_value
+                current["status_id"] = data["status_id"]
+                values = {row["field_id"]: row for row in current["custom_fields_values"]}
+                for row in data.get("custom_fields_values", []):
+                    values[row["field_id"]] = row
+                current["custom_fields_values"] = list(values.values())
                 apply("status")
             else:
                 self.assertEqual(data, {"custom_fields_values": [{"field_id": 60, "values": None}]})
@@ -112,7 +117,7 @@ class Delivery(DesignerFixture):
                 time.sleep(0.04)
             self.assertEqual(detail["state"], "finished")
             self.assertEqual(detail["messages"][0]["state"], "done")
-        self.assertEqual(self.actions, ["note", "clear", "status"])
+        self.assertEqual(self.actions, ["note", "status"])
         self.notify.assert_called_once()
 
     def test_proof_mattermost_transport_uses_selected_hook(self):
@@ -134,18 +139,19 @@ class Delivery(DesignerFixture):
     def test_success_restart_and_lost_acks(self):
         job = self.prepare("success")
         self.crm.return_value["custom_fields_values"].append(field(70, "unrelated"))
-        self.lose = {"note", "clear", "status"}
+        self.lose = {"note", "status"}
         for _ in range(4):
             self.drain()
             self.now += 10
             self.db = Database(self.temp.name)
             self.addCleanup(self.db.engine.dispose)
-        self.assertEqual(self.actions, ["upload_zip", "publish_zip", "note", "clear", "status"])
+        self.assertEqual(self.actions, ["upload_zip", "publish_zip", "note", "status"])
         self.assertEqual(list(self.notes), ["https://disk.invalid/client"])
         self.assertEqual(self.disk.call_args.args[2], "disk:/amoCRM/Сделки/3/3 3.zip")
         self.assertEqual(self.crm.return_value["status_id"], 20)
         self.assertEqual(self.detail(job)["state"], "finished")
-        self.assertEqual(len(self.detail(job)["delivery"]), 5)
+        self.assertEqual(len(self.detail(job)["delivery"]), 4)
+        self.assertIsNone(self.crm.return_value["custom_fields_values"][0]["values"])
         self.assertFalse(self.send())
 
     def reserve(self):
@@ -174,7 +180,7 @@ class Delivery(DesignerFixture):
         self.upload(worker, j, archive(previews))
         self.post(worker, j, "complete", pub | {"folder": 2, "items": [row]})
         self.drain()
-        self.assertEqual(self.actions, ["status", "upload_zip", "publish_zip", "note", "clear", "status"])
+        self.assertEqual(self.actions, ["status", "upload_zip", "publish_zip", "note", "status"])
         self.assertEqual(self.disk.call_args.args[2], "disk:/amoCRM/Сделки/3/3 2.zip")
         self.assertEqual(self.crm.return_value["status_id"], 20)
         artifact = self.detail(job)["artifacts"][0]
@@ -259,7 +265,7 @@ class Delivery(DesignerFixture):
     def test_manual_unknown_webhook_requires_verification(self):
         job = self.prepare("manual")
         self.drain()
-        self.assertEqual(self.actions, ["note", "clear", "status"])
+        self.assertEqual(self.actions, ["note", "status"])
         self.notify.side_effect = httpx.ReadTimeout("lost ack")
         self.send()
         self.now += 5000
@@ -277,8 +283,101 @@ class Delivery(DesignerFixture):
         self.monitor()
         self.assertEqual(self.actions, ["status"])
         self.assertEqual(self.crm.return_value["status_id"], 40)
+        self.assertTrue(self.send())
+        self.assertEqual(self.notify.call_args.args[1], "technical")
+        self.assertIn("Пустое ТЗ", self.notify.call_args.args[2])
+        self.assertIn("поле 60", self.notify.call_args.args[2])
+        self.assertIn("возвращена менеджеру", self.detail(job)["report"])
         self.assertFalse(self.send())
         self.assertEqual(self.detail(job)["state"], "finished")
+
+    def trigger(self):
+        self.admin("PUT", "/admin/routes/1/2", dict(ROUTE, enabled=True, trigger_field=71))
+
+    def test_trigger_and_spec_clear_in_one_final_update_after_note(self):
+        self.trigger()
+        job = self.prepare("partial")
+        self.crm.return_value["custom_fields_values"].append(field(71, True))
+        self.step()
+        self.amo.update_lead.assert_not_called()
+        self.lose = {"status"}
+        self.step()
+        self.amo.update_lead.assert_called_once_with(
+            "3",
+            {
+                "status_id": 30,
+                "custom_fields_values": [{"field_id": 60, "values": None}, field(71, False)],
+            },
+        )
+        self.now += 5
+        self.drain()
+        self.assertEqual(self.actions, ["note", "status"])
+        self.assertIn("Флажок запуска снят", self.detail(job)["report"])
+        self.assertEqual(self.detail(job)["state"], "finished")
+
+    def test_transient_failure_preserves_both_fields_then_error_clears_only_trigger(self):
+        self.trigger()
+        job = self.prepare("success")
+        self.crm.return_value["custom_fields_values"].append(field(71, True))
+        self.disk.side_effect = httpx.ReadTimeout("timeout")
+        self.step()
+        self.amo.update_lead.assert_not_called()
+        self.now += 5
+        self.drain()
+        self.amo.update_lead.assert_called_once_with(
+            "3", {"status_id": 50, "custom_fields_values": [field(71, False)]}
+        )
+        self.assertEqual(self.detail(job)["outcome"], "error")
+        self.assertEqual(
+            self.crm.return_value["custom_fields_values"][0], field(60, self.detail(job)["raw_spec"])
+        )
+
+    def test_invalid_empty_and_valid_routes_reset_trigger(self):
+        self.trigger()
+        for value, target in (("bad", 50), ("", 40)):
+            job = self.ingest(value)
+            self.crm.return_value["custom_fields_values"].append(field(71, True))
+            self.drain()
+            self.assertEqual(self.detail(job)["state"], "finished")
+            self.amo.update_lead.assert_called_with(
+                "3", {"status_id": target, "custom_fields_values": [field(71, False)]}
+            )
+        job = self.prepare("success")
+        self.drain()
+        self.assertEqual(self.detail(job)["outcome"], "success")
+        self.amo.update_lead.assert_called_with(
+            "3",
+            {
+                "status_id": 20,
+                "custom_fields_values": [{"field_id": 60, "values": None}, field(71, False)],
+            },
+        )
+
+    def test_new_spec_arriving_before_manager_move_is_queued(self):
+        job = self.prepare("empty")
+        self.crm.return_value["custom_fields_values"] = [field(60, json.dumps(spec()))]
+        self.drain()
+        self.assertEqual(self.detail(job)["state"], "cancelled")
+        self.assertEqual(self.admin("GET", "/admin/jobs")[0]["state"], "queued")
+        self.amo.update_lead.assert_not_called()
+        self.assertFalse(self.send())
+
+    def test_rejected_final_patch_retains_spec_when_error_status_succeeds(self):
+        self.trigger()
+        job = self.prepare("manual")
+        self.step()
+        normal = self.amo.update_lead.side_effect
+        self.amo.update_lead.side_effect = RuntimeError("amoCRM API returned HTTP 422.")
+        self.step()
+        self.amo.update_lead.side_effect = normal
+        self.drain()
+        self.assertEqual(self.detail(job)["outcome"], "error")
+        self.amo.update_lead.assert_called_with(
+            "3", {"status_id": 50, "custom_fields_values": [field(71, False)]}
+        )
+        self.assertEqual(
+            self.crm.return_value["custom_fields_values"][0], field(60, self.detail(job)["raw_spec"])
+        )
 
     def test_invalid_is_technical_only(self):
         job = self.prepare("error")
@@ -350,6 +449,10 @@ class Delivery(DesignerFixture):
     def test_delayed_webhook_between_clear_and_status(self):
         job = self.prepare("manual")
         self.step()
+        # Emulate an operation already queued by the previous release.
+        with self.db.transaction() as db:
+            db.execute("UPDATE designer_outbox SET operation='clear_field',payload=json_remove(payload,'$.clear_spec') "
+                       "WHERE operation='move_status' AND job_id=?", (job,))
         self.step()
         self.assertIsNone(self.ingest(""))
         self.drain()
@@ -437,7 +540,7 @@ class Delivery(DesignerFixture):
             self.drain()
         self.assertEqual(self.detail(job)["state"], "finished")
         self.assertEqual([p.split("/")[-1] for p in paths], ["3 3.zip", "3_3.zip", "3_3.zip"])
-        self.assertEqual(self.actions, ["note", "clear", "status"])
+        self.assertEqual(self.actions, ["note", "status"])
 
     def test_proof_disk_transport_reconciles_lost_put_and_publish(self):
         self.admin("PUT", "/admin/connections", {"disk": "mock"})

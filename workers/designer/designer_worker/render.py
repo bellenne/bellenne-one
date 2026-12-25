@@ -9,6 +9,7 @@ import pyvips as vips
 from PIL import Image, ImageCms, ImageDraw, ImageFont
 
 from .composition import Refused, fragment_boxes, geometry, origin, panel_cuts, pixels
+from .index import MIN_SOURCE_SIDE
 
 # Avoid keeping local work files open across retries on Windows.
 vips.cache_set_max(0)
@@ -84,6 +85,8 @@ def sample(image):
 
 def print_layout(source, destination, item, config):
     image = normalized(source)
+    if max(image.width, image.height) < MIN_SOURCE_SIDE:
+        raise Refused("source_missing")
     plan = geometry(image.width, image.height, item, config)
     if item.get("mirror") is True:
         image = image.fliphor()
@@ -137,16 +140,72 @@ def to_pillow(image):
     return Image.fromarray(image.numpy())
 
 
+def panel_labels(item, image_width):
+    width = Decimal(str(item["width"]))
+    panel = Decimal(str(item.get("panel_width") or 100))
+    cuts = panel_cuts(width, panel, image_width)
+    left = 0
+    for index, right in enumerate([*cuts, image_width]):
+        actual = min(panel, width - index * panel)
+        label = f"{cm(actual)} × {cm(item['height'])} см".replace(".", ",")
+        yield left, right, label
+        left = right
+
+
+def marked_preview(preview, item):
+    # Lay out the labels separately so no text covers the customer's image.
+    font_path = Path(os.environ["WINDIR"]) / "Fonts" / "arial.ttf"
+    font = ImageFont.truetype(str(font_path), 22)
+    panels = list(panel_labels(item, preview.width))
+    vertical = panels[0][1] < font.getlength(panels[0][2]) + 10
+    row_height = 40
+    if vertical:
+        font = ImageFont.truetype(str(font_path), min(22, max(10, panels[0][1] - 6)))
+        row_height = round(max(font.getlength(label) for _, _, label in panels)) + 12
+    labels = []
+    ends = []
+    for left, right, label in panels:
+        center = (left + right) // 2
+        half = min(preview.width / 2, font.size / 2 + 2 if vertical else font.getlength(label) / 2 + 5)
+        x = max(half, min(center, preview.width - half))
+        # Stagger labels on narrow strips, including the final remainder.
+        row = next((i for i, end in enumerate(ends) if end <= x - half), len(ends))
+        if row == len(ends):
+            ends.append(0)
+        ends[row] = x + half
+        labels.append((left, center, x, row, label))
+
+    header = row_height * len(ends)
+    marked = Image.new("RGB", (preview.width, preview.height + header), "white")
+    marked.paste(preview, (0, header))
+    draw = ImageDraw.Draw(marked)
+    for left, center, x, row, label in labels:
+        if left:
+            draw.line((left, header, left, marked.height), width=3, fill="white")
+            draw.line((left, header, left, marked.height), width=1, fill="black")
+        y = header - row_height * row - row_height // 2
+        if vertical:
+            strip = Image.new("RGB", (row_height, font.size + 4), "white")
+            ImageDraw.Draw(strip).text(
+                (row_height // 2, strip.height // 2), label, font=font, anchor="mm", fill="black"
+            )
+            strip = strip.transpose(Image.Transpose.ROTATE_90)
+            strip.thumbnail((preview.width, row_height))
+            marked.paste(strip, (round(x - strip.width / 2), y - strip.height // 2))
+        else:
+            draw.text((x, y), label, font=font, anchor="mm", fill="black")
+        if row or x != center:
+            bottom = y + row_height // 2
+            draw.line((x, bottom - 6, center, bottom - 2, center, header - 1), fill="black")
+    return marked
+
+
 def proofs(tiff, directory, item):
     image = vips.Image.new_from_file(str(tiff), fail_on="error")
     preview = to_pillow(reduced(image, 1000))
     preview.save(directory / "preview.png")
     if item.get("panel_markup"):
-        draw = ImageDraw.Draw(preview)
-        for x in panel_cuts(item["width"], item.get("panel_width") or 100, preview.width):
-            draw.line((x, 0, x, preview.height), width=3, fill="white")
-            draw.line((x, 0, x, preview.height), width=1, fill="black")
-        preview.save(directory / "markup.png")
+        marked_preview(preview, item).save(directory / "markup.png")
     if min(item["width"], item["height"]) < 30:
         sheet = image
     else:

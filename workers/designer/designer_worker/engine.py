@@ -7,7 +7,7 @@ import httpx
 from . import VERSION, publication
 from .index import Interrupted, refresh, unc, window
 from .processing import RenderJob
-from .search import confirm, search
+from .search import confirm, search, suitability
 from .security import api_url
 
 
@@ -211,7 +211,14 @@ class Worker:
                     {"seq": seq, "stage": "search", "position": item["position"]},
                     f"-{seq}",
                 )
-                result = search(self.state, item["query"], item["width"], item["height"], verify_root=root)
+                result = search(
+                    self.state,
+                    item["query"],
+                    item["width"],
+                    item["height"],
+                    verify_root=root,
+                    suitable=suitability(item, cfg),
+                )
                 record["results"].append({"position": item["position"], **result})
                 self.state.save(record)
                 self.state.put(row=seq)
