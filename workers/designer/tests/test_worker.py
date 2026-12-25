@@ -96,7 +96,7 @@ class IndexTests(Base):
                     "UPDATE files SET width=?,height=? WHERE relative=?",
                     (pixels(width), pixels(height), name),
                 )
-        limits = {"max_height_increase_cm": 110, "max_height_increase_percent": 30}
+        limits = {"max_height_increase_cm": 150}
         for width, height, expected in [(200, 250, "AB-10 Лес_200х250.jpg"), (615, 226, "AB-10.jpg")]:
             item = {"width": width, "height": height}
             result = search(self.state, "AB-10", width, height, suitable=suitability(item, limits))
@@ -324,6 +324,17 @@ class OneFixture(Base):
 
 
 class Integration(OneFixture):
+    def test_worker_requests_only_centimetres_after_heartbeat(self):
+        self.worker.configure()
+        self.worker.heartbeat()
+        self.worker.configure()
+        self.assertEqual(self.worker.config["max_height_increase_cm"], 150)
+        self.assertNotIn("max_height_increase_percent", self.worker.config)
+        self.create()
+        job = self.worker.request("POST", "jobs/claim-search")
+        self.assertEqual(job["config"]["max_height_increase_cm"], 150)
+        self.assertNotIn("max_height_increase_percent", job["config"])
+
     def test_end_to_end_and_queue_isolation(self):
         regular = self.create(False)
         diagnostic = self.create()

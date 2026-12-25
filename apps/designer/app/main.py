@@ -56,6 +56,7 @@ from .intake import (
     read_lead,
     receive,
     snapshot,
+    worker_config,
 )
 
 
@@ -638,7 +639,7 @@ def create_app(root=None, *, fetch=None, clock=time.time, poll=True):
     @machine.get("/config")
     def config(w=worker_identity):
         with database.transaction(write=False) as db:
-            return snapshot(db, w["mode"])
+            return worker_config(db, w["id"], snapshot(db, w["mode"]))
 
     @machine.post("/workers/heartbeat")
     def heartbeat(data: Heartbeat, w=worker_identity):

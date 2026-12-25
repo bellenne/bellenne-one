@@ -41,12 +41,8 @@ def geometry(w, h, item, config):
     else:
         factor = max(width / w, height / h)
         sw, sh = round(w * factor), round(h * factor)
-    # Compare in the pixel grid, rounding the permitted height once.
-    limit = min(
-        h + config["max_height_increase_cm"] * 72 / 2.54,
-        h * (1 + config["max_height_increase_percent"] / 100),
-    )
-    if sh > round(limit):
+    # Compare the actual scaled height before cropping, in whole pixels at 72 DPI.
+    if sh - h > pixels(config["max_height_increase_cm"]):
         raise Refused("quality")
     direction = item.get("crop_position")
     if (direction in ("left", "right") and sw == width) or (

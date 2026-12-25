@@ -202,10 +202,51 @@ class Designer(DesignerFixture):
                 db.execute("SELECT state FROM designer_jobs WHERE id=?", (j["job_id"],)).fetchone()[0],
                 "processing",
             )
-            self.assertEqual(db.execute("SELECT count(*) FROM designer_schema_versions").fetchone()[0], 9)
+            self.assertEqual(db.execute("SELECT count(*) FROM designer_schema_versions").fetchone()[0], 10)
             db.execute("UPDATE designer_schema_versions SET checksum='broken' WHERE version LIKE '002%'")
         with self.assertRaisesRegex(RuntimeError, "checksum"):
             restored.migrate()
+
+    def test_height_limit_upgrade_and_legacy_worker(self):
+        job_id = self.ingest(spec())
+        previous = self.admin("GET", "/admin/settings")
+        with self.db.transaction() as db:
+            db.execute("DELETE FROM designer_schema_versions WHERE version='010_height_limit_cm'")
+            for table in ("designer_settings", "designer_jobs"):
+                db.execute(
+                    f"""UPDATE {table} SET config=json_set(config,
+                    '$.max_height_increase_cm',110,'$.max_height_increase_percent',30)"""
+                )
+        self.db.migrate()
+        self.db.migrate()
+        settings = self.admin("GET", "/admin/settings")
+        self.assertEqual(settings["version"], previous["version"] + 1)
+        self.assertEqual(settings["config"], previous["config"])
+        self.assertEqual(settings["config"]["max_height_increase_cm"], 150)
+        self.assertNotIn("max_height_increase_percent", settings["config"])
+
+        worker = self.worker()
+        config = self.client.get(API + "/config", headers=worker).json()
+        claimed = self.claim(worker)
+        self.assertEqual(claimed["job_id"], job_id)
+        for limits in (config, claimed["config"]):
+            self.assertEqual(limits["max_height_increase_cm"], 150)
+            self.assertGreaterEqual(limits["max_height_increase_percent"] / 100, 150 * 72 / 2.54)
+        with self.db.transaction(write=False) as db:
+            stored = json.loads(db.execute("SELECT config FROM designer_jobs WHERE id=?", (job_id,)).fetchone()[0])
+            self.assertEqual(stored["max_height_increase_cm"], 150)
+            self.assertNotIn("max_height_increase_percent", stored)
+
+    def test_height_limit_legacy_form_and_explicit_limit(self):
+        for sent, expected in (
+            ({"max_height_increase_cm": 110, "max_height_increase_percent": 30}, 150),
+            ({"max_height_increase_cm": 120, "max_height_increase_percent": 20}, 120),
+            ({"max_height_increase_cm": 110}, 110),
+        ):
+            self.admin("PUT", "/admin/settings", CONFIG | sent)
+            config = self.admin("GET", "/admin/settings")["config"]
+            self.assertEqual(config["max_height_increase_cm"], expected)
+            self.assertNotIn("max_height_increase_percent", config)
 
     def test_platform_session_and_csrf(self):
         other_user = ADMIN | {"X-Bellenne-User-Id": "99"}

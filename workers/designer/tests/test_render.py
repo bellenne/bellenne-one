@@ -17,7 +17,7 @@ from designer_worker.render import (
 from PIL import Image, ImageCms, ImageDraw
 from test_worker import Base
 
-LIMITS = {"max_height_increase_cm": 110, "max_height_increase_percent": 30}
+LIMITS = {"max_height_increase_cm": 150}
 ROW = {"width": 10, "height": 10, "crop_position": "auto"}
 
 
@@ -30,14 +30,13 @@ class Rendering(Base):
     def render(self, item=ROW, source=None):
         return prepare(source or self.input, self.work, item, LIMITS)
 
-    def test_scale_both_bounds_and_cover_before_trim(self):
+    def test_centimetre_limit_before_trim(self):
         for h, target, accepted in (
-            (150, 250, False),
-            (400, 500, True),
-            (400, 510, True),
-            (400, 510.1, False),
-            (100, 130, True),
-            (100, 130.1, False),
+            (150, 250, True),
+            (100, 250, True),
+            (100, 250.1, False),
+            (400, 550, True),
+            (400, 550.1, False),
         ):
             with self.subTest(h=h, target=target):
                 row = {"width": target, "height": target}
@@ -47,14 +46,16 @@ class Rendering(Base):
                     with self.assertRaisesRegex(Refused, "quality"):
                         geometry(pixels(h), pixels(h), row, LIMITS)
         source = pixels(100)
-        row = {"width": 220, "height": 90}
+        row = {"width": 251, "height": 90}
         with self.assertRaisesRegex(Refused, "quality"):
             geometry(source, source, row, LIMITS)
         self.assertEqual(geometry(source, source, row | {"fit_all": True}, LIMITS).excess, (0, 0))
         with self.assertRaisesRegex(Refused, "quality"):
-            geometry(
-                source, source, {"width": 120, "height": 100}, LIMITS | {"max_height_increase_percent": 10}
-            )
+            geometry(source, source, {"width": 90, "height": 251, "fit_all": True}, LIMITS)
+        legacy = {"max_height_increase_cm": 110, "max_height_increase_percent": 30}
+        geometry(source, source, {"width": 200, "height": 100}, legacy)
+        with self.assertRaisesRegex(Refused, "quality"):
+            geometry(source, source, {"width": 220, "height": 100}, legacy)
         with self.assertRaisesRegex(Refused, "dimensions"):
             geometry(source, source, ROW | {"width": 0.001}, LIMITS)
 

@@ -86,7 +86,7 @@ class Worker:
         ack = [int(k) for k in self.state.commands("done")[:100]]
         payload = {
             "version": VERSION,
-            "capabilities": ["file_search", "index", "search_report", "render", "publish"],
+            "capabilities": ["file_search", "index", "search_report", "render", "publish", "height_limit_cm"],
             "acknowledged": ack,
             "fault": self.state.get("fault"),
         }

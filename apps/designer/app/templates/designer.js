@@ -352,8 +352,7 @@
       lease_seconds: ["Аренда, с", 90],
       offline_seconds: ["Порог офлайн, с", 300],
       reminder_minutes: ["Повтор инцидента, мин", 60],
-      max_height_increase_cm: ["Рост высоты, см", 110],
-      max_height_increase_percent: ["Рост высоты, %", 30],
+      max_height_increase_cm: ["Рост высоты, см", 150],
     };
     view.innerHTML = `<article><form id="connections" method="post" autocomplete="off">${connectionFields()}</form></article>
  <article><form id="disk-oauth" method="post" autocomplete="off">

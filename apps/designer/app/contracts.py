@@ -143,8 +143,7 @@ class Settings(Contract):
     retry_seconds: list[PositiveInt] = Field(default_factory=lambda: [60, 300, 900, 1800], max_length=20)
     polling_seconds: PositiveInt = 5
     heartbeat_seconds: PositiveInt = 15
-    max_height_increase_cm: Positive = 110
-    max_height_increase_percent: Positive = 30
+    max_height_increase_cm: Positive = 150
     index_weekday: int = Field(6, ge=0, le=6)
     index_hour: int = Field(3, ge=0, le=23)
     timezone: str = "Europe/Moscow"
@@ -155,6 +154,17 @@ class Settings(Contract):
     diagnostics: bool = False
     update_channel: Literal["stable", "preview"] = "stable"
     check_updates: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_legacy_percent(cls, data):
+        # A settings tab opened before the upgrade may submit both old defaults.
+        if isinstance(data, dict) and "max_height_increase_percent" in data:
+            data = data.copy()
+            del data["max_height_increase_percent"]
+            if data.get("max_height_increase_cm") == 110:
+                del data["max_height_increase_cm"]
+        return data
 
     @field_validator("disk_root")
     @classmethod

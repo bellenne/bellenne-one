@@ -1,4 +1,5 @@
 import json
+import math
 import time
 import unicodedata
 
@@ -28,6 +29,20 @@ def snapshot(db, mode):
     config.pop("production", None)
     config.pop("disk_root", None)
     return dict(config, **roots, mode=mode, version=row["version"])
+
+
+def worker_config(db, worker_id, config):
+    """Adapt only the outgoing copy for workers that still require both keys."""
+    capabilities = db.execute(
+        "SELECT capabilities FROM designer_workers WHERE id=?", (worker_id,)
+    ).fetchone()[0]
+    if "height_limit_cm" in json.loads(capabilities or "[]"):
+        config.pop("max_height_increase_percent", None)
+    else:
+        # Even a one-pixel-high source can grow by the full allowance at 72 DPI.
+        extra_pixels = math.ceil(config["max_height_increase_cm"] * 72 / 2.54)
+        config["max_height_increase_percent"] = 100 * extra_pixels
+    return config
 
 
 def finalize(db, job, outcome, route, mode):

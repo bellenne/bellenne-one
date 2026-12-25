@@ -10,7 +10,7 @@ from fastapi import HTTPException
 
 from .contracts import component
 from .db import digest, encode
-from .intake import finalize, log
+from .intake import finalize, log, worker_config
 
 MONTHS = (
     "Январь",
@@ -107,7 +107,7 @@ def context(db, job):
         "order_number": job["order_number"],
         "mode": job["mode"],
         "state": job["state"],
-        "config": json.loads(job["config"]),
+        "config": worker_config(db, job["worker_id"], json.loads(job["config"])),
         "items": [dict(position=r[0], **json.loads(r[1])) for r in rows],
         "publication_id": publication[0] if publication else None,
         "generation": job["generation"],

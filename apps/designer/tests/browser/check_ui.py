@@ -255,6 +255,8 @@ def check_admin(browser, client):
     page.click("#open-connections")
     page.wait_for_selector("#connections")
     assert page.url.endswith("/designer/#settings")
+    assert page.input_value("#config [name=max_height_increase_cm]") == "150"
+    assert not page.locator("#config [name=max_height_increase_percent]").count()
     assert page.locator("#disk-oauth code").inner_text() == ORIGIN + "/designer/oauth/yandex"
     assert page.locator("#disk-oauth [name=client_secret]").get_attribute("type") == "password"
     assert page.is_visible("#check-disk")
@@ -286,6 +288,7 @@ def check_admin(browser, client):
     for key in ("amo", "disk", "webhook_secret"):
         assert not page.input_value(f"#connections [name={key}]")
     assert webhook not in page.content() and "private-amo-token" not in page.content()
+    page.fill("#config [name=max_height_increase_cm]", "135")
     page.click("#config button")
     page.locator("#config").get_by_text("Сохранено", exact=True).wait_for()
     page.reload()
@@ -293,6 +296,7 @@ def check_admin(browser, client):
     for mode in ("production", "test"):
         for key in ("source_root", "output_root"):
             assert page.input_value(f'input[name="{mode}.{key}"]') == f"\\\\synthetic\\{key}"
+    assert page.input_value("#config [name=max_height_increase_cm]") == "135"
     assert page.input_value("#connections [name=account]") == "1"
     assert page.input_value("#connections [name=amo_url]") == "https://sample.amocrm.ru"
     assert page.input_value("#limits [name=artifact_limit]") == "1048576"

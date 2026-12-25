@@ -127,11 +127,23 @@ class Orders(OneFixture):
         result = self.detail(job)
         self.assertEqual((result["state"], result["outcome"]), ("finished", "success"))
         self.assertEqual(result["delivery"] + result["artifacts"], [])
-        self.assertEqual(self.state.get("results")[0]["candidates"][0]["width"], 3150)
+        # 70.56 -> 95 cm exceeds the old 30% limit. The square now fits without cropping.
+        chosen = self.state.get("results")[0]["metrics"]
+        self.assertEqual((chosen["source_width"], chosen["source_height"]), (2000, 2000))
         self.assertEqual(len(list((self.order / "1/Превью").glob("*.jpg"))), 3)
         self.assertTrue((self.order / "1/Исходник/Макет 1 95 х 95.tiff").is_file())
         self.assertFalse(any(self.folder.rglob("*.zip")))
         self.assertIsNone(self.state.pending())
+
+    def test_search_rejects_better_ratio_when_height_increase_exceeds_150_cm(self):
+        from designer_worker.search import search, suitability
+
+        picture(self.root, "other/AB-10 Лес.png", (2000, 2000))
+        self.worker.tick()
+        item = {"width": 221, "height": 221}
+        result = search(self.state, "AB-10", 221, 221, suitable=suitability(item, self.worker.config))
+        # The square would grow by 150.44 cm, the landscape by 146.92 cm.
+        self.assertEqual(result["candidates"][0]["width"], 3150)
 
     def test_bad_pixels_fallback_to_same_design_and_default_panel(self):
         broken = picture(self.root, "second/AB-10 Лес.jpg", (2000, 2000))
